@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Дайджест рішень конституційних судів: контроль конституційності актів</title>
+<meta name="author" content="В'ячеслав Плескач">
+<meta name="description" content="Рішення конституційних судів по суті щодо конституційності законів та інших актів — дата, посилання, короткий зміст і переклад резолютивної частини українською">
+<style>
+:root{--bg:#f7f6f3;--card:#fff;--ink:#1d1d1b;--mute:#6b6a66;--line:#e4e2dc;--acc:#1f4e79;--acc2:#e8eef5;
+--bad:#8a1f1f;--bad2:#f6e7e7;--good:#2f5f2a;--good2:#e9f1e6;--mid:#7a5a12;--mid2:#f5efe1;--oth:#4b437a;--oth2:#efeef8}
+*{box-sizing:border-box}
+body{margin:0;font:15px/1.55 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--ink)}
+header{padding:20px 24px 8px;max-width:1200px;margin:0 auto}
+h1{font-size:21px;margin:0 0 4px;font-weight:650}
+.sub{color:var(--mute);font-size:13px}
+.wrap{max-width:1200px;margin:0 auto;padding:0 24px 40px}
+.filters{position:sticky;top:0;z-index:5;background:var(--bg);padding:10px 0;border-bottom:1px solid var(--line);display:grid;grid-template-columns:2fr repeat(4,1fr);gap:8px}
+.filters input,.filters select{width:100%;padding:7px 9px;border:1px solid var(--line);border-radius:6px;background:#fff;font:inherit;font-size:14px}
+.chips{grid-column:1/-1;display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+.chip{border:1px solid var(--line);background:#fff;border-radius:999px;padding:3px 11px;font-size:13px;cursor:pointer;user-select:none}
+.chip.on{background:var(--acc);border-color:var(--acc);color:#fff}
+.count{margin-left:auto;color:var(--mute);font-size:13px}
+.list{margin-top:10px}
+details{background:var(--card);border:1px solid var(--line);border-radius:8px;margin:6px 0}
+details[open]{box-shadow:0 1px 6px rgba(0,0,0,.06)}
+summary{list-style:none;cursor:pointer;padding:10px 14px;display:grid;grid-template-columns:96px 1fr;gap:4px 12px}
+summary::-webkit-details-marker{display:none}
+.date{color:var(--mute);font-size:13px;font-variant-numeric:tabular-nums}
+.title{font-weight:560;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+details[open] .title{-webkit-line-clamp:unset}
+.meta{grid-column:2;display:flex;gap:6px;flex-wrap:wrap;font-size:12px}
+.b{padding:1px 8px;border-radius:4px;background:var(--acc2);color:var(--acc)}
+.b.g{background:#f0efeb;color:#4a4945}
+.b.r-bad{background:var(--bad2);color:var(--bad)}.b.r-good{background:var(--good2);color:var(--good)}
+.b.r-mid{background:var(--mid2);color:var(--mid)}.b.r-oth{background:var(--oth2);color:var(--oth)}
+.b.new{background:#fff2a8;color:#5a4a00}
+.b.unoff{background:#fdf3e1;color:#8a5a00}
+.body{padding:0 14px 14px 122px;border-top:1px solid var(--line)}
+.body h4{margin:12px 0 4px;font-size:12px;text-transform:uppercase;letter-spacing:.04em;color:var(--mute);font-weight:600}
+.body p{margin:4px 0;white-space:pre-line}
+.op{background:#faf9f6;border-left:3px solid var(--acc);padding:6px 10px;margin:4px 0;white-space:pre-line}
+.docs a{color:var(--acc)}
+.docs div{font-size:13px;margin:2px 0}
+.more{display:block;margin:14px auto;padding:8px 18px;border:1px solid var(--acc);background:#fff;color:var(--acc);border-radius:6px;cursor:pointer;font:inherit}
+mark{background:#fff2a8;padding:0 1px}
+.note{font-size:12px;color:var(--mute)}
+footer{max-width:1200px;margin:0 auto;padding:16px 24px 40px;color:var(--mute);font-size:12px;border-top:1px solid var(--line)}
+@media(max-width:800px){.filters{grid-template-columns:1fr 1fr}.body{padding-left:14px}summary{grid-template-columns:1fr}.meta{grid-column:1}}
+</style>
+</head>
+<body>
+<header>
+<h1>Дайджест рішень конституційних судів: контроль конституційності актів</h1>
+<div class="sub" id="sub">Рішення по суті щодо конституційності законів, підзаконних актів і міжнародних договорів. Короткий зміст і переклад резолютивної частини — українською.</div>
+</header>
+<div class="wrap">
+<div class="filters">
+<input id="q" type="search" placeholder="Пошук: акт, право, ключове слово, номер справи…">
+<select id="court"><option value="">Усі суди</option></select>
+<select id="result"><option value="">Будь-який результат</option></select>
+<select id="period"><option value="">Увесь період</option></select>
+<select id="sort"><option value="date">Спершу новіші рішення</option><option value="added">Спершу щойно додані</option></select>
+<div class="chips" id="chips">
+<span class="chip" data-f="new">Нові за останнє оновлення</span>
+<span class="chip" data-f="official">Лише з офіційних джерел</span>
+<span class="count" id="count">Завантаження…</span>
+</div>
+</div>
+<div class="list" id="list"></div>
+<button class="more" id="more" hidden>Показати ще</button>
+</div>
+<footer id="foot">
+Укладач: В'ячеслав Плескач. Джерела — офіційні сайти та відкриті дані конституційних судів (перелік і правила відбору — у <a href="https://github.com/" id="repo">репозиторії</a>).
+Короткий зміст і переклад підготовлено автоматизовано й не є офіційним перекладом: перед використанням звіряйте з оригіналом рішення за посиланням.
+</footer>
+<script>
+const RES = {
+  "неконституційний": "r-bad", "незаконний (скасовано)": "r-bad", "частково неконституційний": "r-mid", "конституційний": "r-good",
+  "неконституційний (законодавча прогалина)": "r-mid", "тлумачення": "r-oth", "інше": "r-oth"
+};
+let ALL = [], VIEW = [], shown = 0, META = {};
+const $ = s => document.querySelector(s);
+const esc = s => (s || "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const fmt = d => d ? d.split("-").reverse().join(".") : "—";
+function hl(text, q) {
+  const t = esc(text);
+  if (!q) return t;
+  try { return t.replace(new RegExp("(" + q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").split(/\s+/).filter(Boolean).join("|") + ")", "gi"), "<mark>$1</mark>"); }
+  catch (e) { return t; }
+}
+function card(r, q) {
+  const cls = RES[r.result] || "r-oth";
+  const isNew = META.last_run && r.added_run === META.last_run;
+  return `<details><summary>
+  <span class="date">${fmt(r.date)}</span>
+  <span class="title">${hl(r.title_uk, q)}</span>
+  <span class="meta"><span class="b">${esc(r.country)}</span><span class="b ${cls}">${esc(r.result)}</span>
+  <span class="b g">${esc(r.number)}</span>${r.kind_uk ? `<span class="b g">${esc(r.kind_uk)}</span>` : ""}
+  ${isNew ? '<span class="b new">нове</span>' : ""}${r.official === false ? '<span class="b unoff">неофіційне джерело</span>' : ""}</span>
+  </summary><div class="body">
+  ${r.act_uk ? `<h4>Предмет перевірки</h4><p>${hl(r.act_uk, q)}</p>` : ""}
+  <h4>Короткий зміст</h4><p>${hl(r.summary_uk, q)}</p>
+  ${r.operative_uk ? `<h4>Резолютивна частина (переклад)</h4><div class="op">${hl(r.operative_uk, q)}</div>` : ""}
+  ${(r.keywords_uk || []).length ? `<h4>Ключові слова</h4><p>${hl(r.keywords_uk.join(" · "), q)}</p>` : ""}
+  <h4>Рішення</h4><div class="docs">
+  <div>${esc(r.court_name)}, ${esc(r.number)}, ${fmt(r.date)}${r.published ? ` (оприлюднено ${fmt(r.published)})` : ""}</div>
+  ${r.url ? `<div><a href="${esc(r.url)}" target="_blank" rel="noopener">Сторінка рішення на сайті суду</a></div>` : ""}
+  ${r.doc_url && r.doc_url !== r.url ? `<div><a href="${esc(r.doc_url)}" target="_blank" rel="noopener">Текст рішення (оригінал, ${esc(r.lang_name || r.lang || "")})</a></div>` : ""}
+  ${r.note ? `<div class="note">${esc(r.note)}</div>` : ""}
+  </div></div></details>`;
+}
+function apply() {
+  const q = $("#q").value.trim().toLowerCase();
+  const c = $("#court").value, res = $("#result").value, per = $("#period").value;
+  const onlyNew = $('[data-f="new"]').classList.contains("on");
+  const onlyOff = $('[data-f="official"]').classList.contains("on");
+  VIEW = ALL.filter(r =>
+    (!c || r.court === c) && (!res || r.result === res) && (!per || (r.date || "").startsWith(per)) &&
+    (!onlyNew || r.added_run === META.last_run) && (!onlyOff || r.official !== false) &&
+    (!q || [r.title_uk, r.act_uk, r.summary_uk, r.operative_uk, r.number, r.country, (r.keywords_uk || []).join(" ")]
+      .join(" ").toLowerCase().includes(q)));
+  const key = $("#sort").value === "added" ? "added" : "date";
+  VIEW.sort((a, b) => (b[key] || "").localeCompare(a[key] || "") || (b.date || "").localeCompare(a.date || ""));
+  shown = 0; $("#list").innerHTML = ""; more();
+  $("#count").textContent = `Рішень: ${VIEW.length} з ${ALL.length}`;
+}
+function more() {
+  const q = $("#q").value.trim();
+  $("#list").insertAdjacentHTML("beforeend", VIEW.slice(shown, shown + 50).map(r => card(r, q)).join(""));
+  shown += 50; $("#more").hidden = shown >= VIEW.length;
+}
+fetch("dani.json").then(r => r.json()).then(d => {
+  META = d.meta || {}; ALL = d.rishennia || [];
+  const courts = [...new Map(ALL.map(r => [r.court, r.country])).entries()].sort((a, b) => a[1].localeCompare(b[1], "uk"));
+  courts.forEach(([k, v]) => $("#court").insertAdjacentHTML("beforeend", `<option value="${k}">${esc(v)}</option>`));
+  [...new Set(ALL.map(r => r.result))].sort().forEach(v => $("#result").insertAdjacentHTML("beforeend", `<option>${esc(v)}</option>`));
+  [...new Set(ALL.map(r => (r.date || "").slice(0, 7)).filter(Boolean))].sort().reverse()
+    .forEach(v => $("#period").insertAdjacentHTML("beforeend", `<option value="${v}">${v.split("-").reverse().join(".")}</option>`));
+  if (META.updated) $("#sub").insertAdjacentHTML("beforeend", ` Оновлено: ${fmt(META.updated)}. Період: з ${fmt(META.since)}.`);
+  if (META.repo) $("#repo").href = META.repo;
+  apply();
+}).catch(e => { $("#count").textContent = "Не вдалося завантажити дані"; });
+["#q", "#court", "#result", "#period", "#sort"].forEach(s => $(s).addEventListener("input", apply));
+document.querySelectorAll(".chip[data-f]").forEach(ch => ch.addEventListener("click", () => { ch.classList.toggle("on"); apply(); }));
+$("#more").addEventListener("click", more);
+</script>
+</body>
+</html>

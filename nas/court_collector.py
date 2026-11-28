@@ -1,0 +1,321 @@
+#!/usr/bin/env python3
+"""
+court_collector.py — збирач новин і рішень конституційних судів, недоступних з хмари.
+Працює на NAS (домашня IP). Автор: В'ячеслав Плескач
+
+Джерела:
+  RO  Curtea Constituțională a României — RSS (рішення + пресрелізи; текст береться з RSS,
+      бо сторінки й PDF сайту з NAS закриті перевіркою браузера)
+  MD  Curtea Constituțională a Republicii Moldova — RSS + текст сторінки + посилання на PDF
+  LV  Satversmes tiesa — новини категорії «Tiesvedības jaunumi» + текст новини
+
+Тільки стандартна бібліотека Python 3.8+. Звичайні HTTP-запити, без обходу захисту.
+
+Результат у теці ./out:
+  feed.json              — усі зібрані записи за останні KEEP_DAYS днів (для хмарної задачі)
+  new_<дата_час>.json    — лише нові записи цього запуску
+  state.json             — службовий: що вже бачили
+  collector.log          — журнал
+
+Запуск один раз:   python court_collector.py
+Запуск у циклі:    python court_collector.py --loop 12      (кожні 12 годин)
+"""
+import argparse
+import gzip
+import html
+import json
+import re
+import socket
+import ssl
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+import zlib
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
+from pathlib import Path
+
+UA = "Mozilla/5.0 (compatible; CourtMonitor/0.3; personal legal research)"
+TIMEOUT = 40
+PAUSE_SEC = 5            # пауза між запитами до одного сайту
+KEEP_DAYS = 120          # скільки днів зберігати у feed.json
+MAX_PAGE_FETCH = 15      # максимум нових сторінок на джерело за один запуск
+TEXT_LIMIT = 25000       # обрізання тексту сторінки, символів
+
+BASE = Path(__file__).resolve().parent
+OUT = BASE / "out"
+STATE_FILE = OUT / "state.json"
+FEED_FILE = OUT / "feed.json"
+LOG_FILE = OUT / "collector.log"
+
+NS = {"content": "http://purl.org/rss/1.0/modules/content/", "dc": "http://purl.org/dc/elements/1.1/"}
+
+
+# ----------------------------------------------------------------- утиліти
+def log(msg: str) -> None:
+    line = f"{datetime.now():%Y-%m-%d %H:%M:%S} {msg}"
+    print(line, flush=True)
+    try:
+        with LOG_FILE.open("a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+
+
+def fetch(url: str, binary: bool = False):
+    """Повертає (status, text|bytes, final_url). status=0 — мережева помилка."""
+    req = urllib.request.Request(url, headers={
+        "User-Agent": UA,
+        "Accept": "text/html,application/xhtml+xml,application/xml,application/rss+xml,*/*;q=0.8",
+        "Accept-Language": "ro,lv,uk,en;q=0.7",
+        "Accept-Encoding": "gzip, deflate",
+    })
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT, context=ssl.create_default_context()) as r:
+            raw = r.read(15_000_000)
+            enc = (r.headers.get("Content-Encoding") or "").lower()
+            if "gzip" in enc:
+                raw = gzip.decompress(raw)
+            elif "deflate" in enc:
+                raw = zlib.decompress(raw)
+            if binary:
+                return r.status, raw, r.geturl()
+            charset = r.headers.get_content_charset() or "utf-8"
+            return r.status, raw.decode(charset, errors="ignore"), r.geturl()
+    except urllib.error.HTTPError as e:
+        return e.code, b"" if binary else "", url
+    except (urllib.error.URLError, socket.timeout, ConnectionError, ssl.SSLError) as e:
+        log(f"  мережева помилка {url}: {e}")
+        return 0, b"" if binary else "", url
+
+
+BLOCK_RX = re.compile(r"Just a moment|Verifying your browser|One moment, please|challenge-platform|"
+                      r"Attention Required|Web Page Blocked", re.I)
+
+
+def is_blocked(text: str) -> bool:
+    return bool(BLOCK_RX.search(text[:20000]))
+
+
+def html_to_text(fragment: str) -> str:
+    s = re.sub(r"<(script|style|noscript|nav|header|footer|form)[^>]*>.*?</\1>", " ", fragment, flags=re.S | re.I)
+    s = re.sub(r"<br\s*/?>|</p>|</div>|</li>|</h\d>|</tr>", "\n", s, flags=re.I)
+    s = re.sub(r"<[^>]+>", " ", s)
+    s = html.unescape(s)
+    s = re.sub(r"[ \t\xa0]+", " ", s)
+    s = re.sub(r"\n\s*\n+", "\n", s)
+    return s.strip()
+
+
+def main_text(page: str, anchor: str = "") -> str:
+    text = ""
+    for rx in (r"<main[^>]*>(.*?)</main>", r"<article[^>]*>(.*?)</article>", r"<body[^>]*>(.*?)</body>"):
+        m = re.search(rx, page, re.S | re.I)
+        if m:
+            text = html_to_text(m.group(1))
+            break
+    text = text or html_to_text(page)
+    # якщо на сторінці є заголовок запису — відрізаємо меню перед ним
+    key = re.sub(r"\s+", " ", anchor).strip()[:40]
+    flat = re.sub(r"\s+", " ", text)
+    if key and key in flat:
+        text = flat[flat.index(key):]
+    return text[:TEXT_LIMIT]
+
+
+def to_iso(value: str) -> str:
+    value = (value or "").strip()
+    if not value:
+        return ""
+    try:
+        return parsedate_to_datetime(value).astimezone(timezone.utc).isoformat(timespec="seconds")
+    except (TypeError, ValueError):
+        pass
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).isoformat(timespec="seconds")
+    except ValueError:
+        return value
+
+
+def parse_rss(xml_text: str):
+    xml_text = xml_text.lstrip("﻿ \r\n\t")
+    root = ET.fromstring(xml_text)
+    for it in root.iter("item"):
+        g = lambda tag: (it.findtext(tag, default="", namespaces=NS) or "").strip()
+        yield {
+            "guid": g("guid") or g("link"),
+            "title": html.unescape(g("title")),
+            "url": g("link").split("#")[0],
+            "date": to_iso(g("pubDate") or g("dc:date")),
+            "category": ", ".join(c.text.strip() for c in it.findall("category") if c.text),
+            "rss_summary": html_to_text(g("description")),
+            "rss_fulltext": html_to_text(g("content:encoded"))[:TEXT_LIMIT],
+        }
+
+
+# ----------------------------------------------------------------- джерела
+RO_BACKFILL_SINCE = "2026-06-01"   # до якої дати догортати стрічку під час першого запуску
+
+
+def src_ro(seen: set):
+    items, page = [], 1
+    while page <= 40:
+        url = "https://www.ccr.ro/feed/" + (f"?paged={page}" if page > 1 else "")
+        st, txt, _ = fetch(url)
+        if st != 200 or is_blocked(txt):
+            if page == 1:
+                log(f"RO: RSS недоступний (HTTP {st})")
+                return []
+            break
+        batch = list(parse_rss(txt))
+        if not batch:
+            break
+        items += batch
+        fresh = [b for b in batch if "RO:" + b["guid"] not in seen]
+        oldest = min((b["date"] for b in batch if b["date"]), default="")
+        if not fresh or (oldest and oldest[:10] < RO_BACKFILL_SINCE):
+            break
+        page += 1
+        time.sleep(PAUSE_SEC)
+    out, local = [], set()
+    for it in items:
+        rid = "RO:" + it["guid"]
+        if rid in seen or rid in local:
+            continue
+        local.add(rid)
+        kind = "рішення" if re.search(r"^DECIZIA|^HOTĂRÂREA|^AVIZ", it["title"], re.I) or "Decizii" in it["category"] \
+            else ("пресреліз" if "Comunicat" in it["category"] or "COMUNICAT" in it["title"].upper() else "новина")
+        out.append({**it, "id": rid, "court": "RO", "kind": kind,
+                    "pdf_links": [it["url"]] if it["url"].lower().endswith(".pdf") else [],
+                    "page_text": "",
+                    "note": "сторінки й PDF ccr.ro з NAS закриті перевіркою браузера; текст лише з RSS"})
+    return out
+
+
+def src_md(seen: set):
+    url = "https://www.constcourt.md/rss_feed.php?l=ro"
+    st, txt, _ = fetch(url)
+    if st != 200 or is_blocked(txt):
+        log(f"MD: RSS недоступний (HTTP {st})")
+        return []
+    out, fetched = [], 0
+    for it in parse_rss(txt):
+        rid = "MD:" + it["guid"]
+        if rid in seen:
+            continue
+        rec = {**it, "id": rid, "court": "MD", "kind": "новина/рішення", "pdf_links": [], "page_text": ""}
+        if it["url"] and fetched < MAX_PAGE_FETCH:
+            time.sleep(PAUSE_SEC)
+            pst, page, final = fetch(it["url"])
+            fetched += 1
+            if pst == 200 and not is_blocked(page):
+                rec["page_text"] = main_text(page, it["title"])
+                rec["pdf_links"] = sorted({urllib.parse.urljoin(final, h) for h in
+                                           re.findall(r'href="([^"]+\.pdf)"', page, re.I)})
+            else:
+                rec["note"] = f"сторінка не відкрилась (HTTP {pst})"
+        out.append(rec)
+    return out
+
+
+def src_lv(seen: set):
+    base = "https://www.satversmestiesa.lv"
+    url = base + "/lv/jaunumi?category%5B80%5D=80"
+    st, page, _ = fetch(url)
+    if st != 200 or is_blocked(page):
+        log(f"LV: список новин недоступний (HTTP {st})")
+        return []
+    out, fetched = [], 0
+    for row in page.split('<div class="views-row">')[1:]:
+        m = re.search(r'<a href="(/lv/jaunums/[^"]+)"[^>]*>(.*?)</a>', row, re.S)
+        if not m:
+            continue
+        link = base + m.group(1)
+        rid = "LV:" + m.group(1)
+        if rid in seen:
+            continue
+        d = re.search(r'<time datetime="([^"]+)"', row)
+        teaser = re.search(r'field-article-content">(.*?)</div>', row, re.S)
+        rec = {"id": rid, "court": "LV", "kind": "новина про справу", "guid": m.group(1),
+               "title": html_to_text(m.group(2)), "url": link, "date": to_iso(d.group(1)) if d else "",
+               "category": "Tiesvedības jaunumi", "rss_summary": html_to_text(teaser.group(1)) if teaser else "",
+               "rss_fulltext": "", "pdf_links": [], "page_text": ""}
+        if fetched < MAX_PAGE_FETCH:
+            time.sleep(PAUSE_SEC)
+            pst, art, final = fetch(link)
+            fetched += 1
+            if pst == 200 and not is_blocked(art):
+                rec["page_text"] = main_text(art, rec["title"])
+                rec["case_links"] = sorted({urllib.parse.urljoin(final, h) for h in
+                                            re.findall(r'href="(/lv/ierosinatas-un-izskatitas-lietas/[^"]+)"', art)})
+                rec["pdf_links"] = sorted({urllib.parse.urljoin(final, h) for h in
+                                           re.findall(r'href="([^"]*(?:/download|\.pdf)[^"]*)"', art, re.I)})
+        out.append(rec)
+    return out
+
+
+SOURCES = [("RO", src_ro), ("MD", src_md), ("LV", src_lv)]
+
+
+# ----------------------------------------------------------------- основний цикл
+def load_json(path: Path, default):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return default
+
+
+def run_once() -> int:
+    OUT.mkdir(exist_ok=True)
+    state = load_json(STATE_FILE, {})
+    feed = load_json(FEED_FILE, [])
+    now = datetime.now(timezone.utc)
+    new_all = []
+    for code, fn in SOURCES:
+        seen = set(state.get(code, []))
+        try:
+            recs = fn(seen)
+        except Exception as e:  # одне джерело не повинно зупиняти інші
+            log(f"{code}: помилка {type(e).__name__}: {e}")
+            recs = []
+        for r in recs:
+            r["fetched_at"] = now.isoformat(timespec="seconds")
+        new_all += recs
+        state[code] = (list(seen) + [r["id"] for r in recs])[-3000:]
+        log(f"{code}: нових записів {len(recs)}")
+        time.sleep(PAUSE_SEC)
+
+    cutoff = (now - timedelta(days=KEEP_DAYS)).isoformat()
+    feed = [r for r in feed if r.get("fetched_at", "") >= cutoff] + new_all
+    FEED_FILE.write_text(json.dumps(feed, ensure_ascii=False, indent=1), encoding="utf-8")
+    STATE_FILE.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+    if new_all:
+        p = OUT / f"new_{datetime.now():%Y%m%d_%H%M}.json"
+        p.write_text(json.dumps(new_all, ensure_ascii=False, indent=1), encoding="utf-8")
+        log(f"Збережено {len(new_all)} нових записів у {p.name}; у feed.json всього {len(feed)}")
+    else:
+        log(f"Нових записів немає; у feed.json всього {len(feed)}")
+    return len(new_all)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--loop", type=float, default=0, help="повторювати кожні N годин")
+    a = ap.parse_args()
+    if not a.loop:
+        run_once()
+        return 0
+    while True:
+        try:
+            run_once()
+        except Exception as e:
+            log(f"Неочікувана помилка: {type(e).__name__}: {e}")
+        log(f"Наступний запуск через {a.loop} год.")
+        time.sleep(a.loop * 3600)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
