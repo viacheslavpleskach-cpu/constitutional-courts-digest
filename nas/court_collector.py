@@ -38,7 +38,7 @@ from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 
-UA = "Mozilla/5.0 (compatible; CourtMonitor/0.4; personal legal research)"
+UA = "Mozilla/5.0 (compatible; CourtMonitor/0.5; personal legal research)"
 TIMEOUT = 40
 PAUSE_SEC = 5            # пауза між запитами до одного сайту
 KEEP_DAYS = 120          # скільки днів зберігати у feed.json
@@ -235,35 +235,73 @@ def src_md(seen: set):
             _md_page(it["url"], it["title"], rec)
             fetched += 1
         out.append(rec)
-    # одноразове догортання новин до BACKFILL_SINCE за послідовними номерами сторінок
-    if ids and "MD:backfill_done" not in seen:
-        nid, misses = min(ids) - 1, 0
-        while nid > 0 and misses < 25:
-            u = f"https://www.constcourt.md/libview.php?l=ro&idc=7&id={nid}"
-            time.sleep(PAUSE_SEC)
-            pst, page, final = fetch(u)
-            nid -= 1
-            if pst != 200 or is_blocked(page):
-                misses += 1
-                continue
-            t = re.search(r"<title>(.*?)</title>", page, re.S)
-            title = html_to_text(t.group(1)) if t else ""
-            dm = re.search(r"(\d{2}\.\d{2}\.\d{4})(?:\s+\d{1,2}:\d{2})?", html_to_text(page)[:20000])
-            dstr = dm.group(0) if dm else ""
-            if dm:
-                dd, mm, yy = dm.group(1).split(".")
-                if f"{yy}-{mm}-{dd}" < BACKFILL_SINCE:
-                    break
-            misses = 0
-            rid = "MD:" + u
-            if rid in seen or MD_SKIP.search(title) or not MD_KEEP.search(title):
-                continue
-            rec = {"id": rid, "court": "MD", "kind": "новина/рішення", "guid": u, "title": title, "url": u,
-                   "date": dstr, "category": "Noutăți", "rss_summary": "", "rss_fulltext": "",
-                   "pdf_links": [], "page_text": main_text(page, title)}
-            rec["pdf_links"] = sorted({urllib.parse.urljoin(final, h) for h in re.findall(r'href="([^"]+\.pdf)"', page, re.I)})
-            out.append(rec)
+    # догортання новин до BACKFILL_SINCE за послідовними номерами сторінок (частинами, з продовженням)
+    if ids:
+        out += _md_backfill(seen, min(ids) - 1)
+    return out
+
+
+MD_BACKFILL_PER_RUN = 120   # максимум сторінок догортання за один запуск
+MD_FAIL_STOP = 5            # зупинитися після стількох невдалих запитів поспіль (сайт перевантажений)
+
+
+def _md_page_date(text: str, title: str) -> str:
+    """Дата публікації новини: формат «27.11 2026» під заголовком (не «Actualizat pe: …» у шапці сайту)."""
+    flat = re.sub(r"\s+", " ", text)
+    key = re.sub(r"\s+", " ", title).strip()[:40]
+    i = flat.find(key) if key else -1
+    tail = flat[i:] if i >= 0 else flat
+    m = re.search(r"\b(\d{1,2})\.(\d{2}) (\d{4})\b", tail)
+    if m:
+        return f"{m.group(3)}-{m.group(2)}-{int(m.group(1)):02d}"
+    clean = re.sub(r"Actualizat pe:\s*\d{2}\.\d{2}\.\d{4}", "", tail)
+    m = re.search(r"\b(\d{2})\.(\d{2})\.(\d{4})\b", clean)
+    return f"{m.group(3)}-{m.group(2)}-{m.group(1)}" if m else ""
+
+
+def _md_backfill(seen: set, start_id: int) -> list:
+    marker = [x for x in seen if x.startswith("MD:backfill:")]
+    if "MD:backfill_done" in seen:
+        return []
+    nid = int(marker[-1].split(":")[-1]) if marker else start_id
+    out, fails, done, pages = [], 0, False, 0
+    while nid > 0 and pages < MD_BACKFILL_PER_RUN:
+        u = f"https://www.constcourt.md/libview.php?l=ro&idc=7&id={nid}"
+        time.sleep(PAUSE_SEC)
+        pst, page, final = fetch(u)
+        pages += 1
+        if pst == 0:
+            fails += 1
+            if fails >= MD_FAIL_STOP:
+                log(f"MD: догортання призупинено на id={nid} — {fails} невдалих запитів поспіль; продовжу наступного запуску")
+                break
+            continue          # той самий id ще раз
+        fails = 0
+        nid -= 1
+        if pst != 200 or is_blocked(page):
+            continue
+        t = re.search(r"<title>(.*?)</title>", page, re.S)
+        title = re.sub(r"\s*//.*$", "", html_to_text(t.group(1)) if t else "")
+        text = main_text(page, title)
+        d = _md_page_date(text, title)
+        if d and d < BACKFILL_SINCE:
+            done = True
+            break
+        rid = "MD:" + u
+        if rid in seen or MD_SKIP.search(title) or not MD_KEEP.search(title):
+            continue
+        rec = {"id": rid, "court": "MD", "kind": "новина/рішення", "guid": u, "title": title, "url": u,
+               "date": d, "category": "Noutăți", "rss_summary": "", "rss_fulltext": "", "page_text": text,
+               "pdf_links": sorted({urllib.parse.urljoin(final, h) for h in re.findall(r'href="([^"]+\.pdf)"', page, re.I)})}
+        out.append(rec)
+    for x in marker:
+        seen.discard(x)
+    if done:
         out.append({"id": "MD:backfill_done", "court": "MD", "kind": "службовий", "title": "", "date": "", "url": ""})
+        log(f"MD: догортання завершено (дійшли до {BACKFILL_SINCE})")
+    else:
+        out.append({"id": f"MD:backfill:{nid}", "court": "MD", "kind": "службовий", "title": "", "date": "", "url": ""})
+        log(f"MD: догортання продовжиться з id={nid}")
     return out
 
 
@@ -376,7 +414,8 @@ def run_once() -> int:
     service = [r for r in new_all if r.get("kind") == "службовий"]
     new_all = [r for r in new_all if r.get("kind") != "службовий"]
     for r in service:
-        state.setdefault(r["court"], []).append(r["id"])
+        if r["id"] not in state.setdefault(r["court"], []):
+            state[r["court"]].append(r["id"])
     cutoff = (now - timedelta(days=KEEP_DAYS)).isoformat()
     feed = [r for r in feed if r.get("fetched_at", "") >= cutoff]
     # прибрати з feed службові новини Молдови й Латвії, що потрапили туди до версії 0.4
