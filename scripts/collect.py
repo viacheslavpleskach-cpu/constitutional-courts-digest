@@ -16,10 +16,32 @@ from datetime import date
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import DATA, log_cost, now_iso, read_jsonl, write_jsonl  # noqa: E402
+from common import DATA, log_cost, now_iso, read_jsonl, safe_name, write_jsonl  # noqa: E402
+ROOT = DATA.parent
 import courts  # noqa: E402
 
 KANDYDATY = DATA / "kandydaty.jsonl"
+
+
+def update_existing(old: dict, c: dict) -> bool:
+    """Доповнити наявного кандидата. Якщо з'явився кращий текст чи посилання на текст, а кандидат був
+    відкладений (postponed), — зняти позначку й видалити кеш тексту, щоб obrobka.py teksty завантажив його знову."""
+    better = False
+    for k in ("url", "title_orig"):
+        if c.get(k) and not old.get(k):
+            old[k] = c[k]
+    if c.get("doc_url") and c["doc_url"] != old.get("doc_url"):
+        old["doc_url"], better = c["doc_url"], True
+    if len(c.get("text_inline") or "") > len(old.get("text_inline") or "") + 500:
+        old["text_inline"], better = c["text_inline"], True
+    if better and old.get("status") == "new" and old.get("postponed"):
+        old["postponed_before"] = old.pop("postponed")
+        old["text_updated"] = now_iso()
+        cache = ROOT / "cache" / "teksty" / (safe_name(old["id"]) + ".txt")
+        if cache.exists():
+            cache.unlink()
+        return True
+    return False
 
 
 def main() -> int:
@@ -45,14 +67,12 @@ def main() -> int:
         except Exception as e:  # один суд не зупиняє інші
             got, err = [], f"{type(e).__name__}: {e}"
             traceback.print_exc(limit=2)
-        added = 0
+        added = refreshed = 0
         for c in got:
             c["collected_at"] = now_iso()
             if c["id"] in base:
-                old = base[c["id"]]
-                for k in ("doc_url", "url", "text_inline", "title_orig"):
-                    if c.get(k) and not old.get(k):
-                        old[k] = c[k]
+                if update_existing(base[c["id"]], c):
+                    refreshed += 1
                 continue
             c["status"] = "new" if c["prefilter"] != "excluded" else "excluded"
             base[c["id"]] = c
@@ -74,10 +94,16 @@ def main() -> int:
         print(f"Виключено за правилами обсягу (refilter): {refiltered}")
 
     if a.nas and Path(a.nas).exists():
-        got = courts.from_nas(a.nas, since, until)
+        # уся стрічка NAS від початку наповнення: наявних кандидатів доповнюємо текстом незалежно від періоду,
+        # нових додаємо лише з дат періоду
+        got = courts.from_nas(a.nas, min(since, date(2026, 6, 1)), until)
         added = 0
         for c in got:
-            if c["id"] not in base:
+            if c["id"] in base:
+                update_existing(base[c["id"]], c)
+            elif not c.get("date") or c["date"] < since.isoformat():
+                continue
+            else:
                 c["collected_at"], c["status"] = now_iso(), "new"
                 base[c["id"]] = c
                 added += 1

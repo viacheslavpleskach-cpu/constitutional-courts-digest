@@ -454,8 +454,9 @@ def collect_CA(since, until):
             pf, rs = "check", "Constitutional law — перевірити, чи оцінювалась конституційність закону"
         else:
             pf, rs = "excluded", desc.split("New document")[0].strip() or "без позначки галузі"
-        out.append(cand("CA", m.group(2), d, m.group(1), link, kind="judgment", prefilter=pf, reason=rs,
-                        text=desc, source="decisions.scc-csc.ca RSS", lang="en"))
+        # повний текст рішення Lexum віддає лише у вбудованому фреймі (?iframe=true); сторінка item — оболонка
+        out.append(cand("CA", m.group(2), d, m.group(1), link, doc_url=link.split("?")[0] + "?iframe=true",
+                        kind="judgment", prefilter=pf, reason=rs, text=desc, source="decisions.scc-csc.ca RSS", lang="en"))
     return out
 
 
