@@ -466,8 +466,12 @@ ZA_KW = re.compile(r"constitutional (in)?validity|unconstitutional|constitutiona
 
 
 def _za_item(handle_url):
-    pid = handle_url.split("hdl.handle.net/")[-1]
-    st, txt = fetch(f"https://collections.concourt.org.za/server/api/pid/find?id={pid}", headers={"Accept": "application/json"})
+    if "/items/" in handle_url:  # нові сторінки «recent judgments» посилаються на запис архіву за UUID
+        uuid = handle_url.rstrip("/").rsplit("/", 1)[-1]
+        st, txt = fetch(f"https://collections.concourt.org.za/server/api/core/items/{uuid}", headers={"Accept": "application/json"})
+    else:
+        pid = handle_url.split("hdl.handle.net/")[-1]
+        st, txt = fetch(f"https://collections.concourt.org.za/server/api/pid/find?id={pid}", headers={"Accept": "application/json"})
     if st != 200:
         return None
     md = json.loads(txt).get("metadata", {})
@@ -478,11 +482,16 @@ def _za_item(handle_url):
 
 
 def collect_ZA(since, until):
-    handles = set()
-    st, page = fetch("https://www.concourt.org.za/index.php/decisions-and-case-flow/recent-judgments")
+    handles, za_summaries = set(), {}
+    st, page = fetch("https://www.concourt.org.za/index.php/decisions-and-case-flow/recent-judgments?limit=0")
     for href in set(re.findall(r'href="(/index.php/decisions-and-case-flow/recent-judgments/[^"]+)"', page)):
         st2, p2 = fetch("https://www.concourt.org.za" + href, pause=1.0)
         handles |= set(re.findall(r'(https?://hdl\.handle\.net/[\d.]+/\d+)', p2))
+        handles |= set(re.findall(r'(https://collections\.concourt\.org\.za/items/[0-9a-f-]{36})', p2))
+        # пояснювальна записка для ЗМІ (Media Summary) на сторінці — у текст кандидата
+        ms = re.search(r'itemprop="articleBody"(.*?)</div>\s*</div>', p2, re.S)
+        if ms:
+            za_summaries[href] = one_line(strip_html(ms.group(1)))[:6000]
     q = urllib.parse.quote(f'"{since.year}] ZACC"')
     st, txt = fetch("https://collections.concourt.org.za/server/api/discover/search/objects?scope=e988cf96-24bb-429b-82c4-446ac5679822"
                     f"&dsoType=ITEM&query={q}&size=100", headers={"Accept": "application/json"})
@@ -500,10 +509,13 @@ def collect_ZA(since, until):
         if not in_range(d, since, until):
             continue
         syn = it["syn"]
-        pf, rs = ("check", "у синопсисі — конституційна (не)дійсність акта") if ZA_KW.search(syn) else \
-                 ("excluded", "синопсис без ознак перевірки конституційності акта")
+        media = next((v for v in za_summaries.values() if it["cit"] and it["cit"] in v), "")
+        # рішень ≈30 на рік, тож відсіює Claude за записою для ЗМІ: позначка лише підказує
+        pf, rs = ("check", "у синопсисі чи записці для ЗМІ — конституційна (не)дійсність акта") if ZA_KW.search(syn + " " + media) else \
+                 ("check", "явних ознак перевірки конституційності акта немає — ймовірно exclude, перевірити за записою для ЗМІ")
         out.append(cand("ZA", it["cit"] or it["case"], d, it["title"], h, doc_url=it["pdf"], kind="judgment",
-                        prefilter=pf, reason=rs, text=f"Synopsis: {syn}\nJudge: {it['judge']}\nCase: {it['case']}",
+                        prefilter=pf, reason=rs, text=f"Synopsis: {syn}\nJudge: {it['judge']}\nCase: {it['case']}"
+                        + (f"\nMedia summary: {media}" if media else ""),
                         source="concourt.org.za / collections", lang="en"))
     return out
 
@@ -753,7 +765,7 @@ def collect_IL(since, until):
 def collect_NO(since, until):
     links = set()
     st, rss = fetch("https://lovdata.no/feed?data=newJudgements&type=RSS")
-    links |= set(re.findall(r"https://lovdata\.no/dokument/HR\w+/avgjorelse/hr-\d{4}-\d+-a", rss))
+    links |= set(re.findall(r"https://lovdata\.no/dokument/HR\w+/avgjorelse/hr-\d{4}-\d+-[asp]", rss))
     for year in range(since.year, until.year + 1):
         for off in range(0, 600, 20):
             st, page = fetch(f"https://lovdata.no/register/avgj%C3%B8relser?court=HR&year={year}&offset={off}", pause=1.5)
@@ -761,7 +773,7 @@ def collect_NO(since, until):
             if not found:
                 break
             for base, nr in found:
-                if nr.endswith("-a"):
+                if nr[-2:] in ("-a", "-s", "-p"):  # avdeling, storkammer, plenum (ухвали -u не беремо)
                     links.add(f"https://lovdata.no/dokument/{base}/avgjorelse/{nr}")
     out = []
     for u in sorted(links):
@@ -777,10 +789,19 @@ def collect_NO(since, until):
         k = flat.find("Sammendrag")
         sam = flat[k:k + 3000] if k >= 0 else ""
         nr = u.rsplit("/", 1)[-1].upper()
-        grl = bool(re.search(r"Grunnlov", flat))
-        out.append(cand("NO", nr, d, sam[11:400], u, kind="dom (avdeling)",
-                        prefilter="check" if grl else "excluded",
-                        reason="згадано Конституцію (Grunnloven) — перевірити, чи оцінювався закон" if grl else "без питань Конституції",
+        kind = {"S": "dom (storkammer)", "P": "dom (plenum)"}.get(nr[-1], "dom (avdeling)")
+        # Верховний суд Норвегії перевіряє конституційність закону рідко (пробний запуск 29.11.2026: 6 з 6 відхилено):
+        # storkammer і plenum — завжди на перевірку; avdeling — лише якщо в резюме йдеться про відповідність закону Конституції
+        grl = bool(re.search(r"Grunnlov", sam)) and bool(re.search(
+            r"i strid med Grunnloven|strider mot Grunnloven|grunnlovsstrid|grunnlovsmessig|forenlig med Grunnloven|"
+            r"Grunnloven § \d+[^.]{0,120}(?:lov|forskrift)", sam, re.I))
+        if nr[-1] in "SP":
+            pf, rs = "check", f"{kind} — перевірити, чи оцінювалась конституційність закону"
+        elif grl:
+            pf, rs = "check", "у резюме — відповідність закону чи постанови Конституції"
+        else:
+            pf, rs = "excluded", "avdeling без питання відповідності акта Конституції"
+        out.append(cand("NO", nr, d, sam[11:400], u, kind=kind, prefilter=pf, reason=rs,
                         text=sam, source="lovdata.no", lang="no"))
     return out
 
