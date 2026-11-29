@@ -38,7 +38,7 @@ from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 
-UA = "Mozilla/5.0 (compatible; CourtMonitor/0.5; personal legal research)"
+UA = "Mozilla/5.0 (compatible; CourtMonitor/0.6; personal legal research)"
 TIMEOUT = 40
 PAUSE_SEC = 5            # пауза між запитами до одного сайту
 KEEP_DAYS = 120          # скільки днів зберігати у feed.json
@@ -347,7 +347,11 @@ def src_lv(seen: set):
                 _lv_page(rec)
                 fetched += 1
             out.append(rec)
-        if oldest < BACKFILL_SINCE or not fresh:
+        if oldest < BACKFILL_SINCE:
+            if "LV:backfill_done" not in seen:
+                out.append({"id": "LV:backfill_done", "court": "LV", "kind": "службовий", "title": "", "date": "", "url": ""})
+            break
+        if not fresh and "LV:backfill_done" in seen:
             break
         time.sleep(PAUSE_SEC)
     return out
@@ -391,10 +395,33 @@ def load_json(path: Path, default):
         return default
 
 
+SCHEMA = 6
+
+
+def migrate(state: dict, feed: list) -> list:
+    """Одноразово: версія 0.4 записала новинам Молдови дату оновлення сайту замість дати публікації."""
+    if state.get("_schema", 0) >= SCHEMA:
+        return feed
+    kept, dropped, fixed = [], 0, 0
+    for r in feed:
+        if r.get("court") == "MD" and "libview" in r.get("id", "") and r.get("page_text"):
+            d = _md_page_date(r["page_text"], r.get("title", ""))
+            if not d or d < BACKFILL_SINCE:
+                dropped += 1
+                continue
+            if r.get("date") != d:
+                r["date"], fixed = d, fixed + 1
+        kept.append(r)
+    state["MD"] = [x for x in state.get("MD", []) if not x.startswith("MD:backfill")]
+    state["_schema"] = SCHEMA
+    log(f"Міграція стрічки: Молдова — виправлено дат {fixed}, вилучено записів поза періодом {dropped}; догортання буде повторено")
+    return kept
+
+
 def run_once() -> int:
     OUT.mkdir(exist_ok=True)
     state = load_json(STATE_FILE, {})
-    feed = load_json(FEED_FILE, [])
+    feed = migrate(state, load_json(FEED_FILE, []))
     now = datetime.now(timezone.utc)
     new_all = []
     for code, fn in SOURCES:

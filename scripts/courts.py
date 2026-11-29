@@ -665,6 +665,11 @@ def from_nas(feed_path, since, until):
     out = []
     for r in recs:
         d = to_date(r.get("date", ""))
+        if r.get("court") == "MD" and r.get("page_text"):
+            # захист від стрічок версії 0.4: там дата оновлення сайту замість дати публікації
+            pm = re.search(r"(\d{1,2})\.(\d{2}) (\d{4})", r["page_text"][:3000])
+            if pm:
+                d = to_date(f"{int(pm[1]):02d}.{pm[2]}.{pm[3]}") or d
         if not in_range(d, since, until):
             continue
         court, title = r["court"], r.get("title", "")
