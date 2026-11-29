@@ -120,6 +120,8 @@ def refilter(c: dict):
         return "пленарний нález за конституційною скаргою, не контроль норм"
     if court == "EE" and re.search(r"toimingu peale|otsuse peale|[Vv]alimis", title):
         return "виборча скарга, не перевірка акта"
+    if court == "HR" and "usud.hr" in c.get("source", ""):
+        return "пресреліз usud.hr — замінено рішеннями з Narodne novine"
     if court == "FR" and kind == "LOM":
         return "LOM — розмежування компетенції заморських громад, поза обсягом"
     return None
@@ -171,8 +173,82 @@ def collect_IT(since, until):
     return out
 
 
-# ---------------------------------------------------------------- Німеччина: RSS rechtsprechung-im-internet
+# ---------------------------------------------------------------- Німеччина: пресрелізи BVerfG (bvgYY-NNN)
+DE_MONTHS = {"januar": 1, "februar": 2, "märz": 3, "april": 4, "mai": 5, "juni": 6, "juli": 7, "august": 8,
+             "september": 9, "oktober": 10, "november": 11, "dezember": 12}
+DE_AZ = re.compile(r"(\d)\s*(Bv[A-Z])\s*(\d+)/(\d{2})")
+
+
+def _de_date(s):
+    m = re.search(r"(\d{1,2})\.\s*([A-Za-zä]+)\s+(\d{4})", s or "")
+    if m and m.group(2).lower() in DE_MONTHS:
+        return date(int(m.group(3)), DE_MONTHS[m.group(2).lower()], int(m.group(1)))
+    return None
+
+
+def _de_pm(yy, n):
+    """Пресреліз BVerfG № n за рік 20yy → dict або None (404)."""
+    url = f"https://www.bundesverfassungsgericht.de/SharedDocs/Pressemitteilungen/DE/20{yy}/bvg{yy}-{n:03d}.html"
+    st, page = fetch(url, pause=1.0)
+    if st != 200:
+        return {"status": st, "url": url}
+    h1 = one_line(strip_html((re.search(r"<h1[^>]*>(.*?)</h1>", page, re.S) or [0, ""])[1]))
+    body = re.sub(r"<script.*?</script>|<style.*?</style>", "", page, flags=re.S)
+    i = body.find("</h1>")
+    text = one_line(strip_html(body[i:i + 40000])) if i > 0 else ""
+    text = text.split("Zum Seitenanfang")[0]
+    pm_date = _de_date((re.search(r"Datum:\s*vom\s*([^,|]+?\d{4})", text) or [0, ""])[1])
+    dec = re.search(r"(Beschluss|Urteil)\s+vom\s+(\d{1,2}\.\s*[A-Za-zä]+\s+\d{4})\s*-\s*([^A-Z]*?\d\s*Bv[A-Z][^A-Za-z]{2,80})", text)
+    links = [h for h in re.findall(r'href="([^"]+)"', page) if "/SharedDocs/Entscheidungen/" in h]
+    return {"status": 200, "url": url, "title": h1, "text": text, "pm_date": pm_date,
+            "kind": dec.group(1) if dec else "", "dec_date": _de_date(dec.group(2)) if dec else None,
+            "az": [f"{a} {b} {c}/{d}" for a, b, c, d in DE_AZ.findall(dec.group(3))] if dec else [],
+            "dec_url": links[0].split("?")[0] if links else ""}
+
+
 def collect_DE(since, until):
+    out = []
+    for year in range(since.year, until.year + 1):
+        yy = year % 100
+        lo = since if since.year == year else date(year, 1, 1)
+        # стартовий номер: оцінка за днем року, далі назад, доки пресреліз не старший за початок періоду
+        n = max(1, int(lo.timetuple().tm_yday * 80 / 365) - 5)
+        while n > 1:
+            r = _de_pm(yy, n)
+            if r["status"] == 200 and r["pm_date"] and r["pm_date"] < lo:
+                break
+            n = max(1, n - 8)
+        misses = 0
+        while misses < 4 and n < 400:
+            r = _de_pm(yy, n)
+            n += 1
+            if r["status"] != 200:
+                misses += 1
+                continue
+            misses = 0
+            d = r["dec_date"] or r["pm_date"]
+            if not r["az"] or not in_range(d, since, until):
+                continue
+            types = {a.split()[1] for a in r["az"]}
+            low = (r["title"] + " " + r["text"][:1500]).lower()
+            if "einstweilige anordnung" in low or "eilantrag" in low or types <= {"BvQ"}:
+                pf, rs = "excluded", "тимчасовий захід (einstweilige Anordnung)"
+            elif types & {"BvL", "BvF"}:
+                pf, rs = "merits", "контроль норм (BvL — конкретний, BvF — абстрактний)"
+            elif "BvR" in types:
+                pf, rs = "check", "конституційна скарга — перевірити, чи оцінено конституційність закону"
+            else:
+                pf, rs = "excluded", f"{', '.join(sorted(types))} — спір органів, вибори тощо"
+            number = r["az"][0] + (f" u. a." if len(r["az"]) > 1 else "")
+            out.append(cand("DE", number, d, r["title"], r["dec_url"] or r["url"], doc_url=r["dec_url"] or r["url"],
+                            kind=f"{r['kind']} ({', '.join(r['az'])})", prefilter=pf, reason=rs,
+                            text="PRESSEMITTEILUNG: " + r["text"][:6000], source="bundesverfassungsgericht.de (пресрелізи)",
+                            lang="de") | {"published": iso(r["pm_date"]) if r["pm_date"] else ""})
+    return out
+
+
+# ---------------------------------------------------------------- Німеччина: RSS rechtsprechung-im-internet
+def collect_DE_rii(since, until):
     st, txt = fetch("https://www.rechtsprechung-im-internet.de/jportal/docs/feed/bsjrs-bverfg.xml")
     if st != 200:
         raise RuntimeError(f"rii HTTP {st}")
@@ -479,8 +555,64 @@ def collect_PT(since, until):
     return out
 
 
-# ---------------------------------------------------------------- Хорватія: пресрелізи на головній
+# ---------------------------------------------------------------- Хорватія: Narodne novine (офіційний вісник)
+HR_TITLE = re.compile(r"Odluka(?: i Rje[šs]enje)? Ustavnog suda Republike Hrvatske broj:?\s*(.+?)\s+od\s+(\d{1,2}\.\s*\w+\s+\d{4})")
+
+
+def _nn_issue(year, n):
+    url = (f"https://narodne-novine.nn.hr/search.aspx?sortiraj=4&kategorija=1&godina={year}&broj={n}"
+           "&rpp=200&qtype=1&pretraga=da")
+    st, page = fetch(url, pause=1.0)
+    items = []
+    for blk in page.split('<div class="searchListItem">')[1:]:
+        a = re.search(r'<a href="(/clanci/sluzbeni/[\d_]+\.html)"[^>]*>(.*?)</a>', blk, re.S)
+        nd = re.search(r'official-number-and-date">([^<]+)<', blk)
+        if a:
+            items.append({"href": "https://narodne-novine.nn.hr" + a.group(1),
+                          "title": one_line(strip_html(re.sub(r'<span class="score".*?</span>', "", a.group(2), flags=re.S))), "nd": one_line(nd.group(1)) if nd else ""})
+    d = to_date(items[0]["nd"]) if items else None
+    return st, items, d
+
+
 def collect_HR(since, until):
+    out = []
+    for year in range(since.year, until.year + 1):
+        lo = since if since.year == year else date(year, 1, 1)
+        n = max(1, int(lo.timetuple().tm_yday * 140 / 365) - 6)
+        while n > 1:
+            st, items, d = _nn_issue(year, n)
+            if d and d < lo:
+                break
+            n = max(1, n - 8)
+        empty = 0
+        while empty < 3 and n < 400:
+            st, items, d = _nn_issue(year, n)
+            n += 1
+            if not items:
+                empty += 1
+                continue
+            empty = 0
+            for it in items:
+                m = HR_TITLE.search(it["title"])
+                if not m:
+                    continue
+                nums, dec = m.group(1), _hr_date(m.group(2))
+                if not re.search(r"\bU-I-\d", nums):
+                    continue  # U-II (підзаконні акти), U-III (конституційні скарги) тощо — поза обсягом
+                if not in_range(dec, since, until):
+                    continue
+                first = re.search(r"U-I-\d+/\d{4}", nums).group(0)
+                number = first + (" i dr." if "," in nums or " i dr" in nums else "")
+                out.append(cand("HR", number, dec, it["title"], it["href"], doc_url=it["href"],
+                                kind="Odluka" + (" i Rješenje" if "Rje" in it["title"] else ""), prefilter="merits",
+                                reason="odluka Ustavnog suda у справі U-I (контроль закону)",
+                                text=f"{it['title']}\n{it['nd']}", source="narodne-novine.nn.hr", lang="hr")
+                           | {"published": iso(d) if d else ""})
+    return out
+
+
+# ---------------------------------------------------------------- Хорватія: пресрелізи на головній
+def collect_HR_usud(since, until):
     st, page = fetch("https://www.usud.hr/")
     out = []
     for href, label in re.findall(r'href="([^"]*Priop[^"]*\.pdf)"[^>]*>(.*?)</a>', page, re.S):
