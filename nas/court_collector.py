@@ -8,8 +8,11 @@ court_collector.py — збирач новин і рішень конститу�
       бо сторінки й PDF сайту з NAS закриті перевіркою браузера)
   MD  Curtea Constituțională a Republicii Moldova — RSS + текст сторінки + посилання на PDF
   LV  Satversmes tiesa — новини категорії «Tiesvedības jaunumi» + текст новини
+  SI  Ustavno sodišče — офіційний вісник Uradni list RS на PISRS (з 01.03.2026 кожна публікація — окремий
+      PDF pisrs.si/api/uradni-list/objava/uРРРРNNNN.pdf); зберігаються лише odločbe U-I. Для читання PDF
+      потрібен пакет pypdf (pip install pypdf); без нього джерело SI пропускається з записом у журналі.
 
-Тільки стандартна бібліотека Python 3.8+. Звичайні HTTP-запити, без обходу захисту.
+Крім pypdf — лише стандартна бібліотека Python 3.8+. Звичайні HTTP-запити, без обходу захисту.
 
 Результат у теці ./out:
   feed.json              — усі зібрані записи за останні KEEP_DAYS днів (для хмарної задачі)
@@ -19,6 +22,7 @@ court_collector.py — збирач новин і рішень конститу�
 
 Запуск один раз:   python court_collector.py
 Запуск у циклі:    python court_collector.py --loop 12      (кожні 12 годин)
+У Docker з pypdf:  sh -c "pip install -q --root-user-action=ignore pypdf && python court_collector.py --loop 12"
 """
 import argparse
 import gzip
@@ -38,7 +42,7 @@ from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 
-UA = "Mozilla/5.0 (compatible; CourtMonitor/0.6; personal legal research)"
+UA = "Mozilla/5.0 (compatible; CourtMonitor/0.7; personal legal research)"
 TIMEOUT = 40
 PAUSE_SEC = 5            # пауза між запитами до одного сайту
 KEEP_DAYS = 120          # скільки днів зберігати у feed.json
@@ -368,6 +372,66 @@ def _lv_page(rec):
         rec.pop("note", None)
 
 
+SI_START = 760          # перший номер публікації 2026 року для догортання (≈ середина травня)
+SI_PER_RUN = 300        # максимум PDF за запуск
+SI_MISS_STOP = 6        # стільки 404 поспіль — кінець опублікованого
+SI_MONTHS = {"januarja": 1, "februarja": 2, "marca": 3, "aprila": 4, "maja": 5, "junija": 6, "julija": 7,
+             "avgusta": 8, "septembra": 9, "oktobra": 10, "novembra": 11, "decembra": 12}
+
+
+def _si_text(raw: bytes) -> str:
+    import io
+    from pypdf import PdfReader  # noqa: потрібен лише для Словенії
+    reader = PdfReader(io.BytesIO(raw))
+    return "\n".join((pg.extract_text() or "") for pg in reader.pages[:40])
+
+
+def src_si(seen: set):
+    try:
+        import pypdf  # noqa: F401
+    except ImportError:
+        log("SI: пакет pypdf не встановлено — Словенію пропущено (див. команду запуску в шапці файлу)")
+        return []
+    year = datetime.now().year
+    done = [int(x.split(":")[2]) for x in seen if x.startswith(f"SI:{year}:")]
+    n = (max(done) + 1) if done else SI_START
+    out, misses, fetched = [], 0, 0
+    while misses < SI_MISS_STOP and fetched < SI_PER_RUN:
+        url = f"https://pisrs.si/api/uradni-list/objava/u{year}{n:04d}.pdf"
+        time.sleep(2)
+        st, raw, _ = fetch(url, binary=True)
+        if st == 404:
+            misses += 1
+            n += 1
+            continue
+        if st != 200 or raw[:4] != b"%PDF":
+            log(f"SI: {url} — HTTP {st}, зупинка до наступного запуску")
+            break
+        misses, fetched = 0, fetched + 1
+        out.append({"id": f"SI:{year}:{n}", "court": "SI", "kind": "службовий", "title": "", "date": "", "url": ""})
+        try:
+            text = _si_text(raw)
+        except Exception as e:
+            log(f"SI: не вдалося прочитати {url}: {type(e).__name__}")
+            n += 1
+            continue
+        head = re.sub(r"[ \t]+", " ", text[:1500])
+        m = re.search(r"((?:Delna )?[Oo]dločba)\s+(U-I-\d+/\d+(?:[^\n]{0,60}?U-I-\d+/\d+)*)", head)
+        if m:
+            pub = re.search(r"Z DNE (\d{1,2})\.\s*(\d{1,2})\.\s*(\d{4})", head)
+            sej = re.search(r"na seji (\d{1,2})\.\s*([a-zčšž]+)\s+(\d{4})", text[:4000])
+            date_pub = f"{pub[3]}-{int(pub[2]):02d}-{int(pub[1]):02d}" if pub else ""
+            date_dec = f"{sej[3]}-{SI_MONTHS.get(sej[2], 0):02d}-{int(sej[1]):02d}" if sej and sej[2] in SI_MONTHS else ""
+            nums = re.sub(r"\s+", " ", m.group(2)).strip()
+            out.append({"id": f"SI:{nums}", "court": "SI", "kind": m.group(1), "title": f"{m.group(1)} {nums}",
+                        "url": url, "date": date_dec or date_pub, "published": date_pub, "category": "Uradni list RS",
+                        "rss_summary": "", "rss_fulltext": "", "pdf_links": [url], "page_text": text[:TEXT_LIMIT]})
+        n += 1
+    found = sum(1 for r in out if r["kind"] != "службовий")
+    log(f"SI: переглянуто публікацій {fetched} (до № {n - 1}), рішень U-I {found}")
+    return [r for r in out if r["kind"] == "службовий" or r.get("date", "") >= BACKFILL_SINCE]
+
+
 def refill(feed: list, limit: int = 25) -> int:
     """Донавантажити тексти сторінок для записів MD/LV, у яких їх немає (ліміт або збій попереднього запуску)."""
     n = 0
@@ -384,7 +448,7 @@ def refill(feed: list, limit: int = 25) -> int:
     return n
 
 
-SOURCES = [("RO", src_ro), ("MD", src_md), ("LV", src_lv)]
+SOURCES = [("RO", src_ro), ("MD", src_md), ("LV", src_lv), ("SI", src_si)]
 
 
 # ----------------------------------------------------------------- основний цикл

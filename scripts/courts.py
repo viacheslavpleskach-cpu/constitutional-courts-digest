@@ -840,6 +840,14 @@ def from_nas(feed_path, since, until):
                 continue
             case = (r.get("case_links") or [""])[0]
             number = (re.search(r"lieta-nr-([\d-]+)", case) or [None, title[:60]])[1]
+        elif court == "SI":
+            # офіційний вісник Uradni list RS (PISRS): NAS зберігає лише odločbe U-I з повним текстом PDF
+            pdf = r.get("url", "")
+            out.append(cand("SI", r["id"].split(":", 1)[1], d, title, pdf, doc_url=pdf, kind=r.get("kind", ""),
+                            prefilter="merits", reason="odločba U-I з офіційного вісника (PISRS)",
+                            text=(r.get("page_text") or "")[:30000], source="pisrs.si (Uradni list RS) через NAS", lang="sl")
+                       | {"published": r.get("published", "")})
+            continue
         else:
             continue
         pdf = (r.get("pdf_links") or [""])[0]
