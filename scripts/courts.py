@@ -675,11 +675,13 @@ def from_nas(feed_path, since, until):
             num = (re.search(r"DECIZIA nr\.\s*(\d+)\s*din\s*([\d\w ]+\d{4})", title) or [None])
             number = f"Decizia nr.{num[1]}" if num and num[0] else title[:60]
         elif court == "MD":
-            if not re.search(r"hotăr|Curtea a examinat|neconstituțional|constituțional", title + text[:500], re.I):
+            if not re.search(r"verificat constitu|Hotăr|neconstitu|Curtea a examinat|omisiun", title, re.I) or \
+                    re.search(r"Anun[țţ]|Vizit|Seminar|Examinarea unor sesiz", title, re.I):
                 continue
             number = title[:80]
         elif court == "LV":
-            if not re.search(r"spriedum|atzīst|atbilst|neatbilst|pasludin", title + text[:800], re.I):
+            if not re.search(r"(ne)?atbilst|spriedum|atzīst", title, re.I) or \
+                    re.search(r"Sāk izskatīt|ierosin|izbeidz", title, re.I):
                 continue
             case = (r.get("case_links") or [""])[0]
             number = (re.search(r"lieta-nr-([\d-]+)", case) or [None, title[:60]])[1]

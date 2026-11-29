@@ -38,11 +38,11 @@ from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 
-UA = "Mozilla/5.0 (compatible; CourtMonitor/0.3; personal legal research)"
+UA = "Mozilla/5.0 (compatible; CourtMonitor/0.4; personal legal research)"
 TIMEOUT = 40
 PAUSE_SEC = 5            # пауза між запитами до одного сайту
 KEEP_DAYS = 120          # скільки днів зберігати у feed.json
-MAX_PAGE_FETCH = 15      # максимум нових сторінок на джерело за один запуск
+MAX_PAGE_FETCH = 40      # максимум нових сторінок на джерело за один запуск
 TEXT_LIMIT = 25000       # обрізання тексту сторінки, символів
 
 BASE = Path(__file__).resolve().parent
@@ -157,7 +157,8 @@ def parse_rss(xml_text: str):
 
 
 # ----------------------------------------------------------------- джерела
-RO_BACKFILL_SINCE = "2026-06-01"   # до якої дати догортати стрічку під час першого запуску
+BACKFILL_SINCE = "2026-06-01"   # до якої дати догортати стрічки під час першого запуску
+RO_BACKFILL_SINCE = BACKFILL_SINCE
 
 
 def src_ro(seen: set):
@@ -195,66 +196,150 @@ def src_ro(seen: set):
     return out
 
 
+MD_KEEP = re.compile(r"verificat constituționalitatea|verificat constituţionalitatea|Hotăr|neconstituțional|"
+                     r"Curtea a examinat|controlul constituționalității|omisiun", re.I)
+MD_SKIP = re.compile(r"Anun[țţ]|Vizit|Seminar|Reuniun|Delega|Ziua|concurs|Opinia Comisiei", re.I)
+
+
+def _md_page(url, title, rec):
+    pst, page, final = fetch(url)
+    if pst == 200 and not is_blocked(page):
+        rec["page_text"] = main_text(page, title)
+        rec["pdf_links"] = sorted({urllib.parse.urljoin(final, h) for h in re.findall(r'href="([^"]+\.pdf)"', page, re.I)})
+        rec.pop("note", None)
+        return page
+    rec["note"] = f"сторінка не відкрилась (HTTP {pst})"
+    return ""
+
+
 def src_md(seen: set):
     url = "https://www.constcourt.md/rss_feed.php?l=ro"
     st, txt, _ = fetch(url)
     if st != 200 or is_blocked(txt):
         log(f"MD: RSS недоступний (HTTP {st})")
         return []
-    out, fetched = [], 0
+    out, fetched, ids = [], 0, []
     for it in parse_rss(txt):
+        m = re.search(r"[?&]id=(\d+)", it["url"])
+        if m and "idc=7" in it["url"]:
+            ids.append(int(m.group(1)))
         rid = "MD:" + it["guid"]
         if rid in seen:
+            continue
+        if MD_SKIP.search(it["title"]) or not MD_KEEP.search(it["title"]):
+            seen.add(rid)          # службові новини: запам'ятати, але не зберігати
             continue
         rec = {**it, "id": rid, "court": "MD", "kind": "новина/рішення", "pdf_links": [], "page_text": ""}
         if it["url"] and fetched < MAX_PAGE_FETCH:
             time.sleep(PAUSE_SEC)
-            pst, page, final = fetch(it["url"])
+            _md_page(it["url"], it["title"], rec)
             fetched += 1
-            if pst == 200 and not is_blocked(page):
-                rec["page_text"] = main_text(page, it["title"])
-                rec["pdf_links"] = sorted({urllib.parse.urljoin(final, h) for h in
-                                           re.findall(r'href="([^"]+\.pdf)"', page, re.I)})
-            else:
-                rec["note"] = f"сторінка не відкрилась (HTTP {pst})"
         out.append(rec)
+    # одноразове догортання новин до BACKFILL_SINCE за послідовними номерами сторінок
+    if ids and "MD:backfill_done" not in seen:
+        nid, misses = min(ids) - 1, 0
+        while nid > 0 and misses < 25:
+            u = f"https://www.constcourt.md/libview.php?l=ro&idc=7&id={nid}"
+            time.sleep(PAUSE_SEC)
+            pst, page, final = fetch(u)
+            nid -= 1
+            if pst != 200 or is_blocked(page):
+                misses += 1
+                continue
+            t = re.search(r"<title>(.*?)</title>", page, re.S)
+            title = html_to_text(t.group(1)) if t else ""
+            dm = re.search(r"(\d{2}\.\d{2}\.\d{4})(?:\s+\d{1,2}:\d{2})?", html_to_text(page)[:20000])
+            dstr = dm.group(0) if dm else ""
+            if dm:
+                dd, mm, yy = dm.group(1).split(".")
+                if f"{yy}-{mm}-{dd}" < BACKFILL_SINCE:
+                    break
+            misses = 0
+            rid = "MD:" + u
+            if rid in seen or MD_SKIP.search(title) or not MD_KEEP.search(title):
+                continue
+            rec = {"id": rid, "court": "MD", "kind": "новина/рішення", "guid": u, "title": title, "url": u,
+                   "date": dstr, "category": "Noutăți", "rss_summary": "", "rss_fulltext": "",
+                   "pdf_links": [], "page_text": main_text(page, title)}
+            rec["pdf_links"] = sorted({urllib.parse.urljoin(final, h) for h in re.findall(r'href="([^"]+\.pdf)"', page, re.I)})
+            out.append(rec)
+        out.append({"id": "MD:backfill_done", "court": "MD", "kind": "службовий", "title": "", "date": "", "url": ""})
     return out
+
+
+LV_SKIP = re.compile(r"Sāk izskatīt|ierosin|izbeidz|apbalvojum|vizīt|konferenc|seminār", re.I)
 
 
 def src_lv(seen: set):
     base = "https://www.satversmestiesa.lv"
-    url = base + "/lv/jaunumi?category%5B80%5D=80"
-    st, page, _ = fetch(url)
-    if st != 200 or is_blocked(page):
-        log(f"LV: список новин недоступний (HTTP {st})")
-        return []
     out, fetched = [], 0
-    for row in page.split('<div class="views-row">')[1:]:
-        m = re.search(r'<a href="(/lv/jaunums/[^"]+)"[^>]*>(.*?)</a>', row, re.S)
-        if not m:
-            continue
-        link = base + m.group(1)
-        rid = "LV:" + m.group(1)
-        if rid in seen:
-            continue
-        d = re.search(r'<time datetime="([^"]+)"', row)
-        teaser = re.search(r'field-article-content">(.*?)</div>', row, re.S)
-        rec = {"id": rid, "court": "LV", "kind": "новина про справу", "guid": m.group(1),
-               "title": html_to_text(m.group(2)), "url": link, "date": to_iso(d.group(1)) if d else "",
-               "category": "Tiesvedības jaunumi", "rss_summary": html_to_text(teaser.group(1)) if teaser else "",
-               "rss_fulltext": "", "pdf_links": [], "page_text": ""}
-        if fetched < MAX_PAGE_FETCH:
-            time.sleep(PAUSE_SEC)
-            pst, art, final = fetch(link)
-            fetched += 1
-            if pst == 200 and not is_blocked(art):
-                rec["page_text"] = main_text(art, rec["title"])
-                rec["case_links"] = sorted({urllib.parse.urljoin(final, h) for h in
-                                            re.findall(r'href="(/lv/ierosinatas-un-izskatitas-lietas/[^"]+)"', art)})
-                rec["pdf_links"] = sorted({urllib.parse.urljoin(final, h) for h in
-                                           re.findall(r'href="([^"]*(?:/download|\.pdf)[^"]*)"', art, re.I)})
-        out.append(rec)
+    for pg in range(0, 20):
+        url = base + "/lv/jaunumi?category%5B80%5D=80" + (f"&page={pg}" if pg else "")
+        st, page, _ = fetch(url)
+        if st != 200 or is_blocked(page):
+            if pg == 0:
+                log(f"LV: список новин недоступний (HTTP {st})")
+            break
+        rows = page.split('<div class="views-row">')[1:]
+        if not rows:
+            break
+        oldest, fresh = "9999", 0
+        for row in rows:
+            m = re.search(r'<a href="(/lv/jaunums/[^"]+)"[^>]*>(.*?)</a>', row, re.S)
+            if not m:
+                continue
+            d = re.search(r'<time datetime="([^"]+)"', row)
+            date_iso = to_iso(d.group(1)) if d else ""
+            oldest = min(oldest, date_iso[:10] or oldest)
+            link, rid = base + m.group(1), "LV:" + m.group(1)
+            title = html_to_text(m.group(2))
+            if rid in seen or (date_iso and date_iso[:10] < BACKFILL_SINCE):
+                continue
+            fresh += 1
+            if LV_SKIP.search(title):
+                seen.add(rid)
+                continue
+            teaser = re.search(r'field-article-content">(.*?)</div>', row, re.S)
+            rec = {"id": rid, "court": "LV", "kind": "новина про справу", "guid": m.group(1), "title": title,
+                   "url": link, "date": date_iso, "category": "Tiesvedības jaunumi",
+                   "rss_summary": html_to_text(teaser.group(1)) if teaser else "", "rss_fulltext": "",
+                   "pdf_links": [], "page_text": ""}
+            if fetched < MAX_PAGE_FETCH:
+                time.sleep(PAUSE_SEC)
+                _lv_page(rec)
+                fetched += 1
+            out.append(rec)
+        if oldest < BACKFILL_SINCE or not fresh:
+            break
+        time.sleep(PAUSE_SEC)
     return out
+
+
+def _lv_page(rec):
+    pst, art, final = fetch(rec["url"])
+    if pst == 200 and not is_blocked(art):
+        rec["page_text"] = main_text(art, rec["title"])
+        rec["case_links"] = sorted({urllib.parse.urljoin(final, h) for h in
+                                    re.findall(r'href="(/lv/ierosinatas-un-izskatitas-lietas/[^"]+)"', art)})
+        rec["pdf_links"] = sorted({urllib.parse.urljoin(final, h) for h in
+                                   re.findall(r'href="([^"]*(?:/download|\.pdf)[^"]*)"', art, re.I)})
+        rec.pop("note", None)
+
+
+def refill(feed: list, limit: int = 25) -> int:
+    """Донавантажити тексти сторінок для записів MD/LV, у яких їх немає (ліміт або збій попереднього запуску)."""
+    n = 0
+    for r in feed:
+        if n >= limit:
+            break
+        if r.get("court") in ("MD", "LV") and not r.get("page_text") and r.get("url") and r.get("kind") != "службовий":
+            time.sleep(PAUSE_SEC)
+            if r["court"] == "MD":
+                _md_page(r["url"], r.get("title", ""), r)
+            else:
+                _lv_page(r)
+            n += 1
+    return n
 
 
 SOURCES = [("RO", src_ro), ("MD", src_md), ("LV", src_lv)]
@@ -284,12 +369,23 @@ def run_once() -> int:
         for r in recs:
             r["fetched_at"] = now.isoformat(timespec="seconds")
         new_all += recs
-        state[code] = (list(seen) + [r["id"] for r in recs])[-3000:]
+        state[code] = list(dict.fromkeys(list(seen) + [r["id"] for r in recs]))[-5000:]
         log(f"{code}: нових записів {len(recs)}")
         time.sleep(PAUSE_SEC)
 
+    service = [r for r in new_all if r.get("kind") == "службовий"]
+    new_all = [r for r in new_all if r.get("kind") != "службовий"]
+    for r in service:
+        state.setdefault(r["court"], []).append(r["id"])
     cutoff = (now - timedelta(days=KEEP_DAYS)).isoformat()
-    feed = [r for r in feed if r.get("fetched_at", "") >= cutoff] + new_all
+    feed = [r for r in feed if r.get("fetched_at", "") >= cutoff]
+    # прибрати з feed службові новини Молдови й Латвії, що потрапили туди до версії 0.4
+    feed = [r for r in feed if not (r.get("court") == "MD" and (MD_SKIP.search(r.get("title", "")) or not MD_KEEP.search(r.get("title", ""))))
+            and not (r.get("court") == "LV" and LV_SKIP.search(r.get("title", "")))]
+    filled = refill(feed)
+    if filled:
+        log(f"Донавантажено тексти сторінок: {filled}")
+    feed += new_all
     FEED_FILE.write_text(json.dumps(feed, ensure_ascii=False, indent=1), encoding="utf-8")
     STATE_FILE.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
     if new_all:
