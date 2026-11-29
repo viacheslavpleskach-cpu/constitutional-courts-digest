@@ -63,6 +63,16 @@ def main() -> int:
                  prymitka=f"знайдено {len(got)}, нових {added}, merits {by['merits']}, check {by['check']}, "
                           f"excluded {by['excluded']}{', ПОМИЛКА ' + err if err else ''}")
 
+    refiltered = 0
+    for c in base.values():
+        if c.get("status") == "new":
+            why = courts.refilter(c)
+            if why:
+                c["status"], c["prefilter"], c["reason"] = "excluded", "excluded", why
+                refiltered += 1
+    if refiltered:
+        print(f"Виключено за правилами обсягу (refilter): {refiltered}")
+
     if a.nas and Path(a.nas).exists():
         got = courts.from_nas(a.nas, since, until)
         added = 0

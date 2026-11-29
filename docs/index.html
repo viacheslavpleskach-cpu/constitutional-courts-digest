@@ -108,7 +108,10 @@ function card(r, q) {
   ${r.url ? `<div><a href="${esc(r.url)}" target="_blank" rel="noopener">Сторінка рішення на сайті суду</a></div>` : ""}
   ${r.doc_url && r.doc_url !== r.url ? `<div><a href="${esc(r.doc_url)}" target="_blank" rel="noopener">Текст рішення (оригінал, ${esc(r.lang_name || r.lang || "")})</a></div>` : ""}
   ${r.note ? `<div class="note">${esc(r.note)}</div>` : ""}
-  </div></div></details>`;
+  </div>
+  ${(r.analogichni || []).length ? `<h4>Аналогічні рішення щодо тієї самої норми (${r.analogichni.length})</h4><div class="docs">${r.analogichni.map(x =>
+    `<div>${esc(x.number)}, ${fmt(x.date)}${x.url ? ` — <a href="${esc(x.url)}" target="_blank" rel="noopener">сторінка</a>` : ""}${x.doc_url && x.doc_url !== x.url ? `, <a href="${esc(x.doc_url)}" target="_blank" rel="noopener">текст</a>` : ""}${x.note ? ` <span class="note">(${esc(x.note)})</span>` : ""}</div>`).join("")}</div>` : ""}
+  </div></details>`;
 }
 function apply() {
   const q = $("#q").value.trim().toLowerCase();

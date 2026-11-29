@@ -93,8 +93,10 @@ def collect_AT(since, until):
         normen = e["normen"] if isinstance(e["normen"], list) else [e["normen"] or ""]
         text = "Leitsätze: " + " | ".join(dict.fromkeys(e["leits"])) + "\nNormen: " + "; ".join(normen) + \
                "\nSchlagworte: " + e["schlag"]
-        if pref in ("G", "V", "SV", "StV"):
-            pf, rs = "merits", f"Erkenntnis у справі {pref} (перевірка закону/постанови/договору)"
+        if pref in ("G", "SV", "StV") or (pref == "V" and re.search(r"\bG\s*\d", gz)):
+            pf, rs = "merits", f"Erkenntnis у справі {pref} (перевірка закону/договору)"
+        elif pref == "V":
+            pf, rs = "excluded", "V — перевірка законності постанови (ст. 139 B-VG), поза обсягом дайджесту"
         else:
             pf, rs = "excluded", f"Erkenntnis у справі {pref or '?'} — індивідуальна скарга чи інше провадження"
         out.append(cand("AT", gz, to_date(e["date"]), e["leits"][0] if e["leits"] else gz,
@@ -107,6 +109,20 @@ def collect_AT(since, until):
 def _at_doc(url):
     nr = url.split("Dokumentnummer=")[-1] if url else ""
     return f"https://ogd.ris.bka.gv.at/Dokumente/Vfgh/{nr}/{nr}.html" if nr else ""
+
+
+def refilter(c: dict):
+    """Правила обсягу дайджесту для вже зібраних кандидатів (повертає причину виключення або None)."""
+    court, num, kind, title = c["court"], c.get("number", ""), c.get("kind_orig", ""), c.get("title_orig", "")
+    if court == "AT" and num.startswith("V") and not re.search(r"\bG\s*\d", num):
+        return "V — перевірка законності постанови (ст. 139 B-VG), поза обсягом дайджесту"
+    if court == "CZ" and "ústavní stížnost" in kind:
+        return "пленарний нález за конституційною скаргою, не контроль норм"
+    if court == "EE" and re.search(r"toimingu peale|otsuse peale|[Vv]alimis", title):
+        return "виборча скарга, не перевірка акта"
+    if court == "FR" and kind == "LOM":
+        return "LOM — розмежування компетенції заморських громад, поза обсягом"
+    return None
 
 
 # ---------------------------------------------------------------- Італія: відкриті дані
@@ -214,7 +230,7 @@ def collect_CZ(since, until):
             seen.add(sz)
             typ = (re.search(r"Typ řízení:\s*([^\n]+?)\s+(?:Rozhodnutí|Právní věta)", blk.replace("\n", " ")) or [0, ""])[1]
             veta = one_line(blk.split("Právní věta:", 1)[-1])[:2500] if "Právní věta:" in blk else ""
-            if sz.startswith("Pl. ÚS") and "-st" not in sz:
+            if sz.startswith("Pl. ÚS") and "-st" not in sz and "ústavní stížnost" not in typ:
                 pf, rs = "merits", "пленарний нález (контроль норм)"
             else:
                 pf, rs = "excluded", "нález сенату за конституційною скаргою / становисько"
@@ -240,7 +256,9 @@ def collect_EE(since, until):
             continue
         d, nr, sisu = to_date(cells[0]), cells[1], cells[2]
         kind = sisu.split("|")[0].strip()
-        if kind.lower().startswith("kohtuotsus"):
+        if kind.lower().startswith("kohtuotsus") and re.search(r"toimingu peale|otsuse peale|[Vv]alimis", sisu):
+            pf, rs = "excluded", "виборча скарга, не перевірка акта"
+        elif kind.lower().startswith("kohtuotsus"):
             pf, rs = "merits", "kohtuotsus (рішення по суті)"
         else:
             pf, rs = "excluded", f"{kind} (ухвала)"
@@ -306,7 +324,7 @@ def collect_BG(since, until, start_id=1380):
 
 
 # ---------------------------------------------------------------- Франція: перелік рішень за рік
-FR_TYPES = {"QPC", "DC", "LP", "LOM"}
+FR_TYPES = {"QPC", "DC", "LP"}  # LOM — розмежування компетенції заморських громад, поза обсягом
 
 
 def collect_FR(since, until):

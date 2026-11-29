@@ -132,6 +132,11 @@ def cmd_paket(a):
             cur = []
     if cur:
         packs.append(cur)
+    # уже включені рішення тих самих судів — щоб розпізнати серії однакових рішень
+    courts_in = {c["court"] for c in todo}
+    vidomi = [{k: r.get(k, "") for k in ("id", "court", "number", "date", "act_uk", "result")}
+              for r in read_jsonl(RISHENNIA) if r["court"] in courts_in]
+    (ROBOTA / "vidomi.json").write_text(json.dumps(vidomi, ensure_ascii=False, indent=1), encoding="utf-8")
     total = 0
     for i, p in enumerate(packs, 1):
         path = ROBOTA / f"paket_{i:02d}.json"
@@ -150,9 +155,13 @@ def cmd_zapys(a):
     base = load()
     rish = {r["id"]: r for r in read_jsonl(RISHENNIA)}
     files = sorted(ROBOTA.glob("rezultaty_*.json"))
-    inc = exc = 0
+    inc = exc = ser = 0
+    series = []
     for f in files:
         for r in json.loads(f.read_text(encoding="utf-8")):
+            if r.get("decision") == "series":
+                series.append(r)
+                continue
             c = base.get(r["id"])
             if not c:
                 print("  невідомий id:", r["id"])
@@ -179,13 +188,33 @@ def cmd_zapys(a):
                    "note": r.get("note", ""), "added": rish.get(r["id"], {}).get("added") or date.today().isoformat(),
                    "added_run": rish.get(r["id"], {}).get("added_run") or a.run,
                    "words": len(r["summary_uk"].split())}
+            if rish.get(r["id"], {}).get("analogichni"):
+                rec["analogichni"] = rish[r["id"]]["analogichni"]
             rish[r["id"]] = rec
             c["status"] = "done"
             inc += 1
         f.rename(f.with_suffix(".prijnato"))
+    # серії: рішення, однакове з уже включеним (та сама норма, той самий результат) — до картки першого
+    for r in series:
+        c, lead = base.get(r["id"]), rish.get(r.get("series_of", ""))
+        if not c:
+            print("  невідомий id:", r["id"])
+            continue
+        log_cost(a.run, "rezultat", c["court"], r["id"], text=json.dumps(r, ensure_ascii=False))
+        if not lead:
+            print(f"  {r['id']}: series_of «{r.get('series_of')}» немає серед рішень → відкладено")
+            c["postponed"] = "серія: перше рішення не знайдено"
+            continue
+        an = lead.setdefault("analogichni", [])
+        if not any(x["id"] == r["id"] for x in an):
+            an.append({"id": r["id"], "number": r.get("number") or c["number"], "date": r.get("date") or c.get("date"),
+                       "url": c.get("url", ""), "doc_url": c.get("doc_url", ""), "note": r.get("note", "")})
+            an.sort(key=lambda x: x.get("date") or "")
+        c["status"], c["series_of"] = "done", lead["id"]
+        ser += 1
     write_jsonl(RISHENNIA, sorted(rish.values(), key=lambda r: (r.get("date") or "", r["id"]), reverse=True))
     save(base)
-    print(f"Прийнято в дайджест: {inc}; відхилено: {exc}; у базі рішень: {len(rish)}")
+    print(f"Прийнято в дайджест: {inc}; додано до серій: {ser}; відхилено: {exc}; у базі рішень: {len(rish)}")
 
 
 def cmd_dodaty(a):
