@@ -19,6 +19,7 @@ import argparse
 import csv
 import json
 import re
+import time
 import sys
 from collections import defaultdict
 from datetime import date
@@ -96,6 +97,12 @@ def cmd_teksty(a):
             p.write_text(c["text_inline"], encoding="utf-8")
             continue
         t, how = get_text(c)
+        if len(t) < 300 and c.get("doc_url"):
+            # великі сторінки (напр. повний текст рішення Канади, ~1,5 МБ) інколи віддаються з обривом — ще одна спроба
+            time.sleep(8)
+            t2, how2 = get_text(c)
+            if len(t2) > len(t):
+                t, how = t2, how2 + " (2-га спроба)"
         if len(t) < 300 and c.get("text_inline"):
             t, how = c["text_inline"], how + "; використано текст зі збирача"
         p.write_text(t, encoding="utf-8")

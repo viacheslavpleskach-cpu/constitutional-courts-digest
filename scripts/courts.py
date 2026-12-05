@@ -474,11 +474,32 @@ def _za_item(handle_url):
         st, txt = fetch(f"https://collections.concourt.org.za/server/api/pid/find?id={pid}", headers={"Accept": "application/json"})
     if st != 200:
         return None
-    md = json.loads(txt).get("metadata", {})
+    item = json.loads(txt)
+    md = item.get("metadata", {})
     g = lambda k: (md.get(k) or [{"value": ""}])[0]["value"]
+    doc = g("dc.link.judgment") or _za_bitstream(item.get("uuid") or item.get("id", ""))
     return {"title": g("dc.title"), "date": g("dc.date.judgment"), "cit": g("dc.identifier.citation"),
-            "case": g("dc.identifier.casenumber"), "syn": g("dc.concourt.synopsis"), "pdf": g("dc.link.judgment"),
+            "case": g("dc.identifier.casenumber"), "syn": g("dc.concourt.synopsis"), "pdf": doc,
             "judge": g("dc.contributor.judge"), "handle": handle_url}
+
+
+def _za_bitstream(uuid):
+    """Повний текст рішення в архіві DSpace: спершу витягнутий текст (пакет TEXT), інакше PDF (ORIGINAL)."""
+    if not uuid:
+        return ""
+    st, txt = fetch(f"https://collections.concourt.org.za/server/api/core/items/{uuid}/bundles",
+                    headers={"Accept": "application/json"})
+    if st != 200:
+        return ""
+    bundles = {b["name"]: b["_links"]["bitstreams"]["href"] for b in json.loads(txt).get("_embedded", {}).get("bundles", [])}
+    for name in ("TEXT", "ORIGINAL"):
+        if name in bundles:
+            st, txt = fetch(bundles[name], headers={"Accept": "application/json"})
+            if st == 200:
+                bs = json.loads(txt).get("_embedded", {}).get("bitstreams", [])
+                if bs:
+                    return f"https://collections.concourt.org.za/server/api/core/bitstreams/{bs[0]['id']}/content"
+    return ""
 
 
 def collect_ZA(since, until):
