@@ -54,7 +54,8 @@ mark{background:#fff2a8;padding:0 1px}
 footer{max-width:1200px;margin:0 auto;padding:16px 24px 40px;color:var(--mute);font-size:12px;border-top:1px solid var(--line)}
 footer a{color:var(--acc)}
 .filters-k{grid-template-columns:2fr repeat(6,1fr)}
-@media(max-width:1100px){.filters-k{grid-template-columns:repeat(4,1fr)}.filters-k input{grid-column:1/-1}}
+.filters-d{grid-template-columns:2fr repeat(5,1fr)}
+@media(max-width:1100px){.filters-k,.filters-d{grid-template-columns:repeat(4,1fr)}.filters-k input,.filters-d input{grid-column:1/-1}}
 @media(max-width:800px){.filters{grid-template-columns:1fr 1fr}.body{padding-left:14px}summary{grid-template-columns:1fr}.meta{grid-column:1}.tab{padding:8px 10px}}
 </style>
 </head>
@@ -89,9 +90,10 @@ footer a{color:var(--acc)}
 </section>
 
 <section class="panel" id="panel-d" role="tabpanel" aria-labelledby="tab-d" hidden>
-<div class="filters">
+<div class="filters filters-d">
 <input data-f="q" type="search" placeholder="Пошук: порушення, суддя, ключове слово, номер справи…">
 <select data-f="group"><option value="">Усі юрисдикції</option></select>
+<select data-f="kat"><option value="">Будь-яке порушення</option></select>
 <select data-f="result"><option value="">Будь-яке стягнення</option></select>
 <select data-f="period"><option value="">Увесь період</option></select>
 <select data-f="sort"><option value="date">Спершу новіші рішення</option><option value="added">Спершу щойно додані</option></select>
@@ -176,7 +178,7 @@ const D = {
     Рішення латвійських органів подано без імен суддів. Короткий зміст підготовлено автоматизовано й не є офіційним перекладом: перед використанням звіряйте з оригіналом за посиланням.`,
   repo: "https://github.com/viacheslavpleskach-cpu/judicial-discipline-digest",
   group: r => r.jurisdiction || r.country, groupName: r => r.jurisdiction || r.country, result: r => r.sanction,
-  text: r => [r.title_uk, r.misconduct_uk, r.summary_uk, r.sanction_uk, r.number, r.judge, r.judge_position_uk,
+  text: r => [r.title_uk, r.misconduct_uk, (r.kategorii || []).join(" "), r.summary_uk, r.sanction_uk, r.number, r.judge, r.judge_position_uk,
     r.jurisdiction, r.body, (r.keywords_uk || []).join(" ")],
   chip: {us: r => r.country === "США", eu: r => r.country !== "США"},
   card(r, q, isNew) {
@@ -187,6 +189,7 @@ const D = {
     <span class="b g">${esc(r.number)}</span>${isNew ? '<span class="b new">нове</span>' : ""}</span>
     </summary><div class="body">
     ${r.judge || r.judge_position_uk ? `<h4>Суддя</h4><p>${r.judge ? hl(r.judge, q) + (r.judge_position_uk ? ", " : "") : ""}${hl(r.judge_position_uk, q)}</p>` : ""}
+    ${(r.kategorii || []).length ? `<h4>Вид порушення</h4><p>${r.kategorii.map((k, i) => i ? esc(k) : `<b>${esc(k)}</b>`).join(" · ")}</p>` : ""}
     ${r.misconduct_uk ? `<h4>Порушення</h4><p>${hl(r.misconduct_uk, q)}</p>` : ""}
     <h4>Стягнення</h4><div class="op">${hl(r.sanction_uk || r.sanction, q)}</div>
     <h4>Короткий зміст</h4><p>${hl(r.summary_uk, q)}</p>
@@ -243,8 +246,10 @@ function load(T) {
       if (!T.f(n)) continue;
       const cnt = new Map();
       T.all.forEach(r => (r[fld] || []).forEach(v => cnt.set(v, (cnt.get(v) || 0) + 1)));
-      [...cnt.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], "uk"))
-        .forEach(([v, c]) => T.f(n).insertAdjacentHTML("beforeend", `<option value="${esc(v)}">${esc(v)} (${c})</option>`));
+      const last = v => v === "обставини не розкрито";   // дисциплінарна вкладка: невизначена категорія — у кінці
+      const items = [...cnt.entries()].sort((a, b) => last(a[0]) - last(b[0]) || b[1] - a[1] || a[0].localeCompare(b[0], "uk"));
+      items.forEach(([v, c]) => T.f(n).insertAdjacentHTML("beforeend", `<option value="${esc(v)}">${esc(v)} (${c})</option>`));
+      if (!items.length) T.f(n).hidden = true;
     }
     $("#n-" + T.key).textContent = T.all.length;
     ["q", "group", "kat", "pr", "result", "period", "sort"].forEach(n => T.f(n) && T.f(n).addEventListener("input", () => apply(T)));
