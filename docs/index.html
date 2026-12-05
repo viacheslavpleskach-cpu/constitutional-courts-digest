@@ -53,6 +53,8 @@ mark{background:#fff2a8;padding:0 1px}
 .note{font-size:12px;color:var(--mute)}
 footer{max-width:1200px;margin:0 auto;padding:16px 24px 40px;color:var(--mute);font-size:12px;border-top:1px solid var(--line)}
 footer a{color:var(--acc)}
+.filters-k{grid-template-columns:2fr repeat(6,1fr)}
+@media(max-width:1100px){.filters-k{grid-template-columns:repeat(4,1fr)}.filters-k input{grid-column:1/-1}}
 @media(max-width:800px){.filters{grid-template-columns:1fr 1fr}.body{padding-left:14px}summary{grid-template-columns:1fr}.meta{grid-column:1}.tab{padding:8px 10px}}
 </style>
 </head>
@@ -68,9 +70,11 @@ footer a{color:var(--acc)}
 <div class="wrap">
 
 <section class="panel" id="panel-k" role="tabpanel" aria-labelledby="tab-k" hidden>
-<div class="filters">
+<div class="filters filters-k">
 <input data-f="q" type="search" placeholder="Пошук: акт, право, ключове слово, номер справи…">
 <select data-f="group"><option value="">Усі суди</option></select>
+<select data-f="kat"><option value="">Усі категорії</option></select>
+<select data-f="pr"><option value="">Усі принципи</option></select>
 <select data-f="result"><option value="">Будь-який результат</option></select>
 <select data-f="period"><option value="">Увесь період</option></select>
 <select data-f="sort"><option value="date">Спершу новіші рішення</option><option value="added">Спершу щойно додані</option></select>
@@ -140,6 +144,8 @@ const K = {
     ${r.act_uk ? `<h4>Предмет перевірки</h4><p>${hl(r.act_uk, q)}</p>` : ""}
     <h4>Короткий зміст</h4><p>${hl(r.summary_uk, q)}</p>
     ${r.operative_uk ? `<h4>Резолютивна частина (переклад)</h4><div class="op">${hl(r.operative_uk, q)}</div>` : ""}
+    ${(r.kategorii || []).length ? `<h4>Категорія</h4><p>${esc(r.kategorii.join(" · "))}</p>` : ""}
+    ${(r.pryntsypy || []).length ? `<h4>Принципи</h4><p>${esc(r.pryntsypy.join(" · "))}</p>` : ""}
     ${(r.keywords_uk || []).length ? `<h4>Ключові слова</h4><p>${hl(r.keywords_uk.join(" · "), q)}</p>` : ""}
     <h4>Рішення</h4><div class="docs">
     <div>${esc(r.court_name)}, ${esc(r.number)}, ${fmt(r.date)}${r.published ? ` (оприлюднено ${fmt(r.published)})` : ""}</div>
@@ -203,8 +209,10 @@ for (const T of Object.values(TABS)) {
 function apply(T) {
   const q = T.f("q").value.trim().toLowerCase(), g = T.f("group").value, res = T.f("result").value, per = T.f("period").value;
   const on = [...T.el.querySelectorAll(".chip.on")].map(c => c.dataset.c);
+  const kat = T.f("kat") ? T.f("kat").value : "", pr = T.f("pr") ? T.f("pr").value : "";
   T.view = T.all.filter(r =>
     (!g || T.group(r) === g) && (!res || T.result(r) === res) && (!per || (r.date || "").startsWith(per)) &&
+    (!kat || (r.kategorii || []).includes(kat)) && (!pr || (r.pryntsypy || []).includes(pr)) &&
     on.every(c => c === "new" ? r.added_run === T.meta.last_run : (T.chip[c] ? T.chip[c](r) : true)) &&
     (!q || T.text(r).join(" ").toLowerCase().includes(q)));
   const key = T.f("sort").value === "added" ? "added" : "date";
@@ -230,8 +238,16 @@ function load(T) {
     fill(T.f("result"), [...new Set(T.all.map(T.result))].filter(Boolean).sort((a, b) => a.localeCompare(b, "uk")));
     fill(T.f("period"), [...new Set(T.all.map(r => (r.date || "").slice(0, 7)).filter(Boolean))].sort().reverse(),
       v => v.split("-").reverse().join("."));
+    // категорії й принципи (лише вкладка з такими полями) — за частотою, з кількістю рішень
+    for (const [n, fld] of [["kat", "kategorii"], ["pr", "pryntsypy"]]) {
+      if (!T.f(n)) continue;
+      const cnt = new Map();
+      T.all.forEach(r => (r[fld] || []).forEach(v => cnt.set(v, (cnt.get(v) || 0) + 1)));
+      [...cnt.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], "uk"))
+        .forEach(([v, c]) => T.f(n).insertAdjacentHTML("beforeend", `<option value="${esc(v)}">${esc(v)} (${c})</option>`));
+    }
     $("#n-" + T.key).textContent = T.all.length;
-    ["q", "group", "result", "period", "sort"].forEach(n => T.f(n).addEventListener("input", () => apply(T)));
+    ["q", "group", "kat", "pr", "result", "period", "sort"].forEach(n => T.f(n) && T.f(n).addEventListener("input", () => apply(T)));
     T.el.querySelectorAll(".chip[data-c]").forEach(ch => ch.addEventListener("click", () => { ch.classList.toggle("on"); apply(T); }));
     $(".more", T.el).addEventListener("click", () => more(T));
     apply(T);
