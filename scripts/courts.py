@@ -12,6 +12,7 @@ import html
 import io
 import json
 import re
+import time
 import urllib.parse
 import zipfile
 from datetime import date, timedelta
@@ -206,28 +207,69 @@ def _de_pm(yy, n):
             "dec_url": links[0].split("?")[0] if links else ""}
 
 
+WARNINGS = {}                  # код суду → опис збою, за якого збирач повернув лише частину знайденого (читає collect.py)
+DE_NET_RETRIES = (20,)         # пауза (с) перед повтором пресрелізу після мережевої помилки чи 429/5xx
+                               # (fetch уже сам повторює запит і пробує curl, тож один повтор достатній)
+DE_NET_STOP = 6                # стільки пресрелізів поспіль з мережевими збоями — сайт недоступний, зупинка
+
+
+def _de_pm_retry(yy, n):
+    """_de_pm з повторами: мережева помилка (status 0), 429 і 5xx — тимчасові, 404 та інші 4xx — ні."""
+    r = _de_pm(yy, n)
+    for wait in DE_NET_RETRIES:
+        if r["status"] == 0 or r["status"] == 429 or r["status"] >= 500:
+            time.sleep(wait)
+            r = _de_pm(yy, n)
+        else:
+            break
+    return r
+
+
+def _de_net_fail(r):
+    return r["status"] == 0 or r["status"] == 429 or r["status"] >= 500
+
+
 def collect_DE(since, until):
-    out = []
+    out, failed = [], []
     for year in range(since.year, until.year + 1):
         yy = year % 100
         lo = since if since.year == year else date(year, 1, 1)
         # стартовий номер: оцінка за днем року, далі назад, доки пресреліз не старший за початок періоду
         n = max(1, int(lo.timetuple().tm_yday * 80 / 365) - 5)
+        back_net = 0
         while n > 1:
-            r = _de_pm(yy, n)
+            r = _de_pm_retry(yy, n)
+            if _de_net_fail(r):
+                back_net += 1
+                if back_net >= DE_NET_STOP:
+                    WARNINGS["DE"] = (f"bundesverfassungsgericht.de недоступний: {back_net} пресрелізів поспіль "
+                                      f"не завантажено (останній bvg{yy}-{n:03d}, статус {r['status'] or 'мережа'})")
+                    return out
+            else:
+                back_net = 0
             if r["status"] == 200 and r["pm_date"] and r["pm_date"] < lo:
                 break
             n = max(1, n - 8)
-        misses = 0
+        misses = net_run = 0
         while misses < 4 and n < 400:
-            r = _de_pm(yy, n)
+            r = _de_pm_retry(yy, n)
             n += 1
+            if _de_net_fail(r):
+                # мережевий збій — не «пресрелізу немає»: не рахуємо як пропуск, але запам'ятовуємо
+                failed.append(f"bvg{yy}-{n - 1:03d} ({r['status'] or 'мережа'})")
+                net_run += 1
+                if net_run >= DE_NET_STOP:
+                    break
+                continue
+            net_run = 0
             if r["status"] != 200:
                 misses += 1
                 continue
             misses = 0
             d = r["dec_date"] or r["pm_date"]
-            if not r["az"] or not in_range(d, since, until):
+            # BVerfG оприлюднює рішення через тижні після ухвалення: період перевіряємо і за датою рішення,
+            # і за датою пресрелізу, інакше рішення, ухвалене до початку вікна, не потрапить у жоден запуск
+            if not r["az"] or not (in_range(d, since, until) or in_range(r["pm_date"], since, until)):
                 continue
             types = {a.split()[1] for a in r["az"]}
             low = (r["title"] + " " + r["text"][:1500]).lower()
@@ -244,6 +286,10 @@ def collect_DE(since, until):
                             kind=f"{r['kind']} ({', '.join(r['az'])})", prefilter=pf, reason=rs,
                             text="PRESSEMITTEILUNG: " + r["text"][:6000], source="bundesverfassungsgericht.de (пресрелізи)",
                             lang="de") | {"published": iso(r["pm_date"]) if r["pm_date"] else ""})
+    if failed:
+        # знайдене повертаємо, а збій показуємо в підсумку collect.py як помилку суду (привід для повтору --courts DE)
+        WARNINGS["DE"] = (f"мережеві збої bundesverfassungsgericht.de: {len(failed)} пресрелізів не завантажено "
+                          f"({', '.join(failed[:6])}{' …' if len(failed) > 6 else ''})")
     return out
 
 

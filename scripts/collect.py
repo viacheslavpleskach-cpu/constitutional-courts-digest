@@ -67,6 +67,9 @@ def main() -> int:
         except Exception as e:  # один суд не зупиняє інші
             got, err = [], f"{type(e).__name__}: {e}"
             traceback.print_exc(limit=2)
+        # частковий збір (знайдене збережено, але частину джерела не завантажено) — теж помилка суду в підсумку
+        if not err and getattr(courts, "WARNINGS", {}).get(code):
+            err = "ЧАСТКОВО: " + courts.WARNINGS.pop(code)
         added = refreshed = 0
         for c in got:
             c["collected_at"] = now_iso()
