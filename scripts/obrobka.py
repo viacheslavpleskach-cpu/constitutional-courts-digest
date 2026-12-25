@@ -7,6 +7,7 @@
   zapys   — прийняти результати Claude (robota/rezultaty_*.json) → data/rishennia.jsonl
   sajt    — зібрати docs/dani.json для сторінки
   zvit    — звіт про витрати з data/vytraty.csv
+  pdf     — прийняти PDF рішень StGH (Ліхтенштейн), надіслані власником: --file <файл або тека>
 
 Приклад тижневого запуску:
   python3 -I scripts/obrobka.py teksty --run R
@@ -27,7 +28,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import (CACHE, DATA, ROOT, VYTRATY, blocked, est_tokens, fetch, log_cost, now_iso, pdf_to_text,  # noqa: E402
-                    read_jsonl, safe_name, strip_html, write_jsonl)
+                    read_jsonl, robots_zaborona, safe_name, strip_html, to_date, write_jsonl)
 from courts import COURTS  # noqa: E402
 
 KANDYDATY = DATA / "kandydaty.jsonl"
@@ -63,6 +64,8 @@ def get_text(c) -> tuple:
     u = c.get("doc_url") or c.get("url")
     if not u:
         return "", "немає посилання"
+    if robots_zaborona(u):
+        return "", "не завантажується (заборона robots.txt)"
     st, raw = fetch(u, binary=True, pause=1.5)
     if st != 200 or not raw:
         return "", f"HTTP {st}"
@@ -96,8 +99,11 @@ def cmd_teksty(a):
         if c["court"] == "IT" and c.get("text_inline"):
             p.write_text(c["text_inline"], encoding="utf-8")
             continue
-        t, how = get_text(c)
-        if len(t) < 300 and c.get("doc_url"):
+        if c.get("text_pdf"):
+            t, how = c["text_pdf"], "pdf власника"
+        else:
+            t, how = get_text(c)
+        if len(t) < 300 and c.get("doc_url") and not robots_zaborona(c["doc_url"]):
             # великі сторінки (напр. повний текст рішення Канади, ~1,5 МБ) інколи віддаються з обривом — ще одна спроба
             time.sleep(8)
             t2, how2 = get_text(c)
@@ -279,6 +285,76 @@ def cmd_dodaty(a):
     print(f"Додано вручну: {n}")
 
 
+LI_NR = re.compile(r"(?<!\d)(20\d\d)[/_. -](\d{1,3})(?!\d)")
+
+
+def li_rozbir(text: str) -> dict:
+    """Дата й резолютивна частина (Spruch) з тексту рішення StGH."""
+    m = re.search(r"Sitzung\s+vom\s+(\d{1,2}\.\s*[A-Za-zä]+\s+20\d\d)", text) or \
+        re.search(r"Vaduz,\s+den\s+(\d{1,2}\.\s*[A-Za-zä]+\s+20\d\d)", text)
+    d = to_date(re.sub(r"\s+", " ", m.group(1))) if m else None
+    sachverhalt = r"\s*".join("SACHVERHALT")
+    sp = re.search(r"(?:zu\s+Recht\s+erkannt|beschlossen|entschieden)\s*:(.*?)\n\s*(?:" + sachverhalt +
+                   r"|Sachverhalt|TATBESTAND|BEGRÜNDUNG)\b", text, re.S)
+    return {"date": d.isoformat() if d else "", "spruch": re.sub(r"\s+", " ", sp.group(1)).strip() if sp else ""}
+
+
+def cmd_pdf(a):
+    """PDF рішень StGH, які власник відкрив сам: текст, дата й Spruch — до кандидата (дані зберігаються в kandydaty.jsonl).
+    Номер справи — з назви файла (напр. «StGH 2026_034.pdf»), інакше — із заголовка рішення (до «Sitzung vom»)."""
+    from courts import cand
+    if not a.file or not Path(a.file).exists():
+        sys.exit("Вкажіть --file <файл або тека з PDF>")
+    src = Path(a.file)
+    files = sorted(p for p in src.iterdir() if p.suffix.lower() == ".pdf") if src.is_dir() else [src]
+    base, n = load(), 0
+    for f in files:
+        raw = f.read_bytes()
+        text = re.sub(r"[ \t]+", " ", re.sub(r"\n\s*\n+", "\n", pdf_to_text(raw))).strip() if raw[:5] == b"%PDF-" else ""
+        if len(text) < 1000:
+            print(f"  {f.name}: пропущено — не PDF або скан без текстового шару")
+            continue
+        if "Staatsgerichtshof" not in text[:3000]:
+            print(f"  {f.name}: пропущено — не схоже на рішення StGH")
+            continue
+        head = re.search(r"StGH\s+(20\d\d/\d{1,3})(?!\d)", re.split(r"Sitzung\s+vom", text, maxsplit=1)[0])
+        name = LI_NR.search(f.stem)
+        in_name = f"{name[1]}/{int(name[2]):03d}" if name else ""
+        in_head = "{}/{:03d}".format(head[1][:4], int(head[1][5:])) if head else ""
+        if in_name and in_head and in_name != in_head:
+            print(f"  {f.name}: пропущено — у назві файла {in_name}, у тексті {in_head}")
+            continue
+        nr = in_name or in_head
+        if not nr:
+            print(f"  {f.name}: пропущено — номера справи немає; назвіть файл, напр., «StGH 2026_034.pdf»")
+            continue
+        r = li_rozbir(text)
+        c = base.get(f"LI:StGH {nr}")
+        if c and c.get("status") == "done":
+            print(f"  {f.name}: StGH {nr} уже в дайджесті — не змінено")
+            continue
+        if not c:
+            c = cand("LI", f"StGH {nr}", "", "", "https://www.gerichtsentscheide.li", kind="Urteil/Beschluss", source="PDF власника", lang="de")
+            c["collected_at"] = now_iso()
+            base[c["id"]] = c
+        for k in ("postponed", "reject_reason"):
+            if c.get(k):
+                c[k + "_before"] = c.pop(k)
+        c["date"] = r["date"] or c.get("date", "")
+        c["status"], c["prefilter"], c["text_pdf"], c["text_updated"] = "new", "check", text, now_iso()
+        norma = re.search(r"verfassungswidrig|gesetzwidrig|staatsvertragswidrig", r["spruch"])
+        c["reason"] = ("у резолютивній частині — «" + norma.group(0) + "»: ймовірно перевірка норми по суті" if norma else
+                       "перевірити за текстом: чи оцінював суд конституційність норми (Spruch цього прямо не показує)")
+        c["text_inline"] = f"Stichworte: {c.get('title_orig', '')}\nSpruch: {r['spruch'] or '[не розпізнано — див. текст]'}"
+        cache = TEKSTY / (safe_name(c["id"]) + ".txt")
+        cache.unlink(missing_ok=True)
+        n += 1
+        print(f"  {f.name}: StGH {nr}, дата {r['date'] or '— не знайдено'}, текст {len(text)} симв., "
+              f"Spruch {len(r['spruch'])} симв.")
+    save(base)
+    print(f"Прийнято PDF: {n} із {len(files)}")
+
+
 def cmd_sajt(a):
     rish = read_jsonl(RISHENNIA)
     for r in rish:
@@ -315,7 +391,7 @@ def cmd_zvit(a):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["teksty", "paket", "zapys", "sajt", "zvit", "dodaty"])
+    ap.add_argument("cmd", choices=["teksty", "paket", "zapys", "sajt", "zvit", "dodaty", "pdf"])
     ap.add_argument("--file", default="")
     ap.add_argument("--ids", default="", help="лише ці id через |")
     ap.add_argument("--run", default=now_iso()[:16].replace(":", ""))
@@ -326,7 +402,8 @@ def main():
     a = ap.parse_args()
     a.courts = [x.strip().upper() for x in a.courts.split(",") if x.strip()]
     a.ids = set(x for x in a.ids.split("|") if x)
-    {"teksty": cmd_teksty, "paket": cmd_paket, "zapys": cmd_zapys, "sajt": cmd_sajt, "zvit": cmd_zvit, "dodaty": cmd_dodaty}[a.cmd](a)
+    {"teksty": cmd_teksty, "paket": cmd_paket, "zapys": cmd_zapys, "sajt": cmd_sajt, "zvit": cmd_zvit, "dodaty": cmd_dodaty,
+     "pdf": cmd_pdf}[a.cmd](a)
 
 
 if __name__ == "__main__":

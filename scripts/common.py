@@ -25,6 +25,16 @@ TIMEOUT = 60
 _last_hit: dict = {}
 
 
+# Сайти, robots.txt яких забороняє автоматичне завантаження (Disallow: / для всіх; перевірено 26.12.2026):
+# посилання на них показуємо, але сторінок і файлів скриптами не беремо
+ROBOTS_ZABORONA = ("gerichtsentscheide.li", "gerichtsentscheidungen.li")
+
+
+def robots_zaborona(url: str) -> bool:
+    host = (urllib.parse.urlsplit(url or "").hostname or "").lower()
+    return any(host == h or host.endswith("." + h) for h in ROBOTS_ZABORONA)
+
+
 def polite(host: str, pause: float) -> None:
     t = _last_hit.get(host)
     if t is not None:

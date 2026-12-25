@@ -785,16 +785,27 @@ def collect_AM(since, until):
 
 # ---------------------------------------------------------------- Ліхтенштейн
 def collect_LI(since, until):
+    """Перелік важливих рішень на stgh.li: номер, ключові слова і посилання — з одного рядка таблиці.
+    Самих рішень (gerichtsentscheide.li) не завантажуємо — заборона robots.txt; PDF від власника приймає obrobka.py pdf."""
     st, page = fetch("https://www.stgh.li/urteile")
-    out = []
-    for href, nr in re.findall(r'href="(https://gerichtsentscheide\.li/default\.aspx\?z=[^"]+)"[^>]*>\s*(\d{4}/\d+)\s*<', page):
+    if st != 200:
+        raise RuntimeError(f"stgh.li HTTP {st}")
+    out, rows = [], 0
+    for tr in re.findall(r"<tr\b.*?</tr>", page, re.S | re.I):
+        m = re.search(r'href="(https://(?:www\.)?gerichtsentscheide\.li/default\.aspx\?z=[^"]+)"[^>]*>\s*(\d{4}/\d+)\s*<', tr)
+        if not m:
+            continue
+        rows += 1
+        href, nr = m.groups()
         if int(nr[:4]) < since.year:
             continue
-        i = page.find(href)
-        kw = one_line(page[i:i + 1500].split("</li>")[0])
+        cells = re.findall(r"<td\b[^>]*>(.*?)</td>", tr[m.end():], re.S | re.I)
+        kw = one_line(cells[0]) if cells else ""
         out.append(cand("LI", f"StGH {nr}", "", kw, href, kind="Urteil/Beschluss", prefilter="check",
-                        reason="перевірити: Normenkontrolle чи індивідуальна скарга; дату взяти з тексту",
-                        text=kw, source="stgh.li / gerichtsentscheide.li", lang="de"))
+                        reason="перевірити: Normenkontrolle чи індивідуальна скарга; є лише ключові слова (текст — obrobka.py pdf)",
+                        text=f"Stichworte: {kw}", source="stgh.li", lang="de"))
+    if not rows:
+        raise RuntimeError("stgh.li: рядків з рішеннями не знайдено — змінилася розмітка сторінки")
     return out
 
 
