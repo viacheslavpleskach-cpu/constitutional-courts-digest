@@ -1015,24 +1015,85 @@ def collect_NO(since, until):
     return out
 
 
-# ---------------------------------------------------------------- Литва: лише неофіційно (RSS LRT)
+# ---------------------------------------------------------------- Литва: пресрелізи суду (teise.pro), запасне — LRT
+# lrkt.lt, TAR і e-seimas закриті Cloudflare і з хмари, і з NAS. Портал юрфаку Вільнюського університету teise.pro
+# передруковує пресрелізи суду (підпис «Konstitucinio Teismo informacija») з посиланням на офіційний текст рішення.
+# Береться саме пошукова стрічка: у стрічці за тегом бракує рішення 21.05.2025 (за 2025 рік — 14 з 15).
+LT_FEED = "https://www.teise.pro/index.php/feed/?s=%22Konstitucinio+Teismo+informacija%22"
+LT_PAUSE = 10.5   # robots.txt teise.pro: Crawl-delay 10
+LT_PAGES = 6      # по 10 дописів на сторінці — приблизно пів року кожна
+LT_SIGN = re.compile(r"Konstitucinio Teismo informacija\s*$", re.I)
+LT_ACT = re.compile(r"https?://(?:www\.)?lrkt\.lt/lt/teismo-aktai/paieska/135/(ta\d+)/content", re.I)
 LT_KW = re.compile(r"prieštarauja Konstitucijai|neprieštarauja Konstitucijai|prieštaravo Konstitucijai|KT:|"
-                   r"Konstitucinis Teismas (nusprendė|pripažino|konstatavo|paskelbė)", re.I)
+                   r"Konstitucinis Teismas:|Konstitucinis Teismas (nusprendė|pripažino|konstatavo|paskelbė)|"
+                   r"konstatavo Konstitucinis Teismas|nepažeid\w+ (pagrindinio šalies įstatymo|Konstitucijos)", re.I)
+
+
+def _rss_items(rss):
+    for it in re.findall(r"<item>(.*?)</item>", rss, re.S):
+        def g(k):
+            m = re.search(f"<{k}(?:\\s[^>]*)?>(.*?)</{k}>", it, re.S)
+            return re.sub(r"<!\[CDATA\[|\]\]>", "", m[1]).strip() if m else ""
+        yield g
+
+
+def _lt_teise(since, until):
+    """Пресрелізи суду з teise.pro → (кандидати, опис збою)."""
+    out = []
+    for page in range(1, LT_PAGES + 1):
+        st, rss = fetch(LT_FEED + (f"&paged={page}" if page > 1 else ""), pause=LT_PAUSE)
+        if st == 404 and page > 1:
+            return out, ""          # стрічка закінчилася
+        if st != 200 or "<rss" not in rss[:2000]:
+            return out, f"teise.pro, сторінка {page}: HTTP {st}"
+        dates = []
+        for g in _rss_items(rss):
+            d, body = to_date(g("pubDate")), g("content:encoded")
+            if d:
+                dates.append(d)
+            text = strip_html(body)
+            if not in_range(d, since, until) or not LT_SIGN.search(text):
+                continue            # коментарі науковців мають посилання на рішення, але не мають підпису суду
+            title, link = one_line(html.unescape(g("title"))), html.unescape(g("link"))
+            act = LT_ACT.search(html.unescape(body))
+            if re.search(r"^Nutraukta byla|nutraukti (bylą|teiseną)", title, re.I):
+                pf, rs = "excluded", "провадження закрито, рішення по суті немає"
+            elif re.search(r"nutarim(e|u|as)\b", text, re.I) and re.search(r"prieštarau?[jv]", text, re.I):
+                pf, rs = "merits", "пресреліз суду про nutarimas щодо відповідності акта Конституції"
+            elif act:
+                pf, rs = "check", "пресреліз суду з посиланням на акт — перевірити, чи це рішення по суті"
+            else:
+                pf, rs = "excluded", "повідомлення суду, не рішення"
+            if pf != "excluded":
+                rs += "; дата — за дописом teise.pro (може бути на день пізнішою за рішення), номер знайти пошуком"
+            out.append(cand("LT", act[1] if act else "teise.pro " + link.rstrip("/").rsplit("/", 1)[-1][:60], d, title, link,
+                            doc_url=act[0] if act else link, kind="пресреліз суду", prefilter=pf, reason=rs,
+                            text=text, source="пресреліз суду через teise.pro (неофіційно)", lang="lt"))
+        if not dates or min(dates) < since:
+            return out, ""
+    return out, f"teise.pro: переглянуто {LT_PAGES} сторінок, до {since} не дійшли"
 
 
 def collect_LT(since, until):
+    out, err = _lt_teise(since, until)
+    rulings = [date.fromisoformat(c["date"]) for c in out if c["prefilter"] == "merits"]
+    # LRT — контроль: новина про рішення, якого на teise.pro (ще) немає
     st, rss = fetch("https://www.lrt.lt/tema/konstitucinis-teismas?rss")
-    out = []
-    for it in re.findall(r"<item>(.*?)</item>", rss, re.S):
-        g = lambda k: html.unescape(re.sub(r"<!\[CDATA\[|\]\]>", "", (re.search(f"<{k}[^>]*>(.*?)</{k}>", it, re.S) or [0, ""])[1])).strip()
-        title, desc, link = one_line(g("title")), one_line(g("description")), g("link")
-        d = to_date(g("pubDate"))
+    if st != 200:
+        err = "; ".join(x for x in (err, f"LRT (запасне джерело): HTTP {st}") if x)
+    for g in _rss_items(rss):
+        title, desc = one_line(html.unescape(g("title"))), one_line(html.unescape(g("description")))
+        link, d = html.unescape(g("link")), to_date(g("pubDate"))
         if not in_range(d, since, until) or not LT_KW.search(title + " " + desc):
             continue
+        if any(abs((d - r).days) <= 1 for r in rulings):
+            continue                # те саме рішення вже є як пресреліз суду
         out.append(cand("LT", "LRT " + link.rsplit("/", 2)[-2] if "/" in link else title[:40], d, title, link,
                         kind="новина ЗМІ", prefilter="check",
-                        reason="неофіційне джерело: знайти саме рішення (nutarimas) і його дату через пошук",
+                        reason="неофіційне джерело, на teise.pro пресрелізу немає: якщо це рішення — знайти його пошуком",
                         text=desc, source="LRT (неофіційно)", lang="lt"))
+    if err:
+        WARNINGS["LT"] = err
     return out
 
 
