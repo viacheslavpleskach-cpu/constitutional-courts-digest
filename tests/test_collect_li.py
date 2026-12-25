@@ -9,6 +9,7 @@ from datetime import date
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+import collect  # noqa: E402
 import courts  # noqa: E402
 import obrobka  # noqa: E402
 from common import robots_zaborona  # noqa: E402
@@ -25,22 +26,66 @@ PAGE = "<table><tbody>" + row("2026/061", "Gestaltungsplan; nachtr&auml;gliche &
        row("2026/051", "Retrozessionen; Zinsen", "b_2") + row("2024/010", "Altes", "c_3") + "</tbody></table>"
 since, until = date(2026, 12, 1), date(2026, 12, 25)
 
-# 1) ключові слова — лише свого рядка; старі роки не беруться
-courts.fetch = lambda url, **k: (200, PAGE)
-got = courts.collect_LI(since, until)
-print("1:", [(c["number"], c["title_orig"]) for c in got])
-assert [(c["number"], c["title_orig"]) for c in got] == [
-    ("StGH 2026/061", "Gestaltungsplan; nachträgliche Änderung"), ("StGH 2026/051", "Retrozessionen; Zinsen")]
-assert got[0]["url"] == Z + "a_1"
+T409 = ("Kundmachung vom 17. November 2026 der Teilaufhebung von Art. 47 Abs. 5 des Gesetzes durch das Urteil des Fürstlich "
+        "Liechtensteinischen Staatsgerichtshofes vom 1. September 2026 (StGH 2026/17)")
+T350 = T409.replace("2026/17", "2025/9 und StGH 2025/10")
 
-# 2) збій сайту чи нова розмітка — помилка, а не «0 рішень»
-for resp in ((503, ""), (200, "<p>neu</p>")):
-    courts.fetch = lambda url, resp=resp, **k: resp
-    try:
-        courts.collect_LI(since, until)
-        raise AssertionError("очікувалася помилка")
-    except RuntimeError as e:
-        print("2:", e)
+
+def lg(lid, title):
+    return f'<tr><td>1</td><td><a href="/chrono/{lid}000?search_text=x">{title}</a></td></tr>\n'
+
+
+LGBL = "<table>" + lg("2025019", "Gesetz über die Abänderung des Gesetzes über den Staatsgerichtshof") + lg("2026410", T409) + \
+       lg("2026409", T409) + lg("2026350", T350) + lg("2018176", T409) + "</table>"
+ISSUED = {"2026410": "10. Dezember 2026", "2026409": "10. Dezember 2026", "2026350": "20. November 2026"}
+
+
+def doc_ok(lid):
+    return 200, (f"<html><body>ausgegeben am {ISSUED[lid]} Die Wortfolge in Art. 47 Abs. 5 wird als verfassungswidrig "
+                 "aufgehoben.</body></html>")
+
+
+def site(urteile=(200, PAGE), lgbl=(200, LGBL), doc=None):
+    def f(url, **k):
+        if "stgh.li" in url:
+            return urteile
+        return (doc or doc_ok(url[-10:-3])) if "/chrono/html/" in url else lgbl
+    return f
+
+
+# 1) stgh.li: ключові слова — лише свого рядка, старі роки не беруться; вісник: період за датою випуску, дубль — один кандидат
+courts.fetch = site()
+got = courts.collect_LI(since, until)
+print("1:", [(c["number"], c["title_orig"][:45]) for c in got])
+assert [(c["number"], c["title_orig"]) for c in got[:2]] == [
+    ("StGH 2026/061", "Gestaltungsplan; nachträgliche Änderung"), ("StGH 2026/051", "Retrozessionen; Zinsen")]
+assert got[0]["url"] == Z + "a_1" and len(got) == 3 and "LI" not in courts.WARNINGS
+v = got[2]
+assert (v["id"], v["date"], v["published"], v["prefilter"]) == ("LI:StGH 2026/017", "2026-09-01", "2026-12-10", "merits")
+assert v["text_inline"].count("LGBl. 2026 Nr.") == 2 and v["doc_url"].endswith("/chrono/html/2026409000")
+two = courts.collect_LI(date(2026, 11, 20), until)[2]
+assert (two["id"], two["number"]) == ("LI:StGH 2025/009", "StGH 2025/009, 2025/010")
+
+# 2) збій одного джерела — «ЧАСТКОВО» зі знайденим в іншому; збій обох — помилка; непрочитане повідомлення — попередження
+courts.fetch = site(urteile=(503, ""))
+assert len(courts.collect_LI(since, until)) == 1 and "stgh.li HTTP 503" in courts.WARNINGS["LI"]
+courts.fetch = site(lgbl=(200, "<p>neu</p>"))
+assert len(courts.collect_LI(since, until)) == 2 and "розмітка" in courts.WARNINGS["LI"]
+courts.fetch = site(urteile=(200, "<p>neu</p>"), lgbl=(500, ""))
+try:
+    courts.collect_LI(since, until)
+    raise AssertionError("очікувалася помилка")
+except RuntimeError as e:
+    print("2:", e)
+courts.fetch = site(doc=(500, ""))
+assert len(courts.collect_LI(since, until)) == 2 and "не прочитано" in courts.WARNINGS["LI"]
+
+# 2а) відхилене за ключовими словами рішення повертається на розгляд, коли про скасування повідомив вісник; один раз
+old = dict(got[0], id=v["id"], status="rejected", reject_reason="за ключовими словами")
+assert collect.update_existing(old, v) and old["status"] == "new" and old["prefilter"] == "merits"
+assert old["reject_reason_before"] and old["title_orig"] == v["title_orig"]
+old["status"] = "rejected"
+assert not collect.update_existing(old, v) and old["status"] == "rejected"
 
 # 3) з gerichtsentscheide.li нічого не завантажується
 assert robots_zaborona(Z + "x") and robots_zaborona("https://www.gerichtsentscheidungen.li/")

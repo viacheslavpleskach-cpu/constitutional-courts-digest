@@ -27,6 +27,16 @@ def update_existing(old: dict, c: dict) -> bool:
     """Доповнити наявного кандидата. Якщо з'явився кращий текст чи посилання на текст, а кандидат був
     відкладений (postponed), — зняти позначку й видалити кеш тексту, щоб obrobka.py teksty завантажив його знову."""
     better = False
+    if c.get("visnyk") and not old.get("visnyk") and old.get("status") in ("new", "rejected"):
+        # LI: про рішення, відоме лише за ключовими словами, вийшло повідомлення у віснику — норму скасовано
+        for k in ("date", "title_orig", "url", "doc_url", "prefilter", "reason", "text_inline", "source", "published", "visnyk"):
+            old[k] = c[k]
+        for k in ("postponed", "reject_reason"):
+            if old.get(k):
+                old[k + "_before"] = old.pop(k)
+        old["status"], old["text_updated"] = "new", now_iso()
+        (ROOT / "cache" / "teksty" / (safe_name(old["id"]) + ".txt")).unlink(missing_ok=True)
+        return True
     for k in ("url", "title_orig"):
         if c.get(k) and not old.get(k):
             old[k] = c[k]

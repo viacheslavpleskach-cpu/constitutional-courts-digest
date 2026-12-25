@@ -784,13 +784,65 @@ def collect_AM(since, until):
 
 
 # ---------------------------------------------------------------- Ліхтенштейн
-def collect_LI(since, until):
+LGBL = "https://www.gesetze.li/chrono"
+
+
+def _li_nr(s):
+    """Номери справ StGH у єдиному вигляді: «StGH 2024/82» → 2024/082."""
+    return [f"{y}/{int(n):03d}" for y, n in re.findall(r"(?<!\d)((?:19|20)\d\d)/(\d{1,3})(?!\d)", s)]
+
+
+def _li_visnyk(since, until):
+    """Урядовий вісник (Landesgesetzblatt): повідомлення уряду про скасування норм рішеннями StGH (ст. 19 абз. 3 StGHG).
+    Період — за датою випуску: повідомлення виходить через 1–3 місяці після рішення."""
+    # пошук за назвою охоплює всі роки (перелік «Neueste» — лише ≈5 тижнів); порожні поля форми обов'язкові — інакше HTTP 500
+    st, page = fetch(LGBL + "/suche?search_text=Staatsgerichtshof&search_loc=titel&lrnr=&lgblid_von=&lgblid_bis=", pause=2.0)
+    if st != 200:
+        raise RuntimeError(f"gesetze.li HTTP {st}")
+    out, hits = {}, re.findall(r'<a\s+href="/chrono/(\d{10})[^"]*"[^>]*>(.*?)</a>', page, re.S)
+    if not hits:
+        raise RuntimeError("gesetze.li: пошук не дав жодного повідомлення — змінилася форма чи розмітка")
+    for lid, title in sorted(hits):
+        if not since.year <= int(lid[:4]) <= until.year:
+            continue
+        title = one_line(title)
+        dec = re.search(r"Staatsgerichtshof\w*\s+vom\s+(\d{1,2}\.\s*\S+\s+\d{4})\s*\((StGH[^)]*)\)", title)
+        if not dec or not _li_nr(dec.group(2)):
+            if "Staatsgerichtshof" in title and title.startswith("Kundmachung"):
+                WARNINGS["LI"] = f"повідомлення LGBl {lid[:4]}.{lid[4:7]} про StGH не розібрано — переглянути вручну"
+            continue
+        nrs = _li_nr(dec.group(2))
+        st, doc = fetch(f"{LGBL}/html/{lid}", pause=2.0)
+        text = one_line(strip_html(doc)) if st == 200 else ""
+        iss = re.search(r"ausgegeben am\s+(\d{1,2}\.\s*\S+\s+\d{4})", text)
+        issued = to_date(iss.group(1)) if iss else None
+        if not issued:
+            WARNINGS["LI"] = f"повідомлення LGBl {lid[:4]}.{lid[4:7]} не прочитано (HTTP {st}) — переглянути вручну"
+            continue
+        if not in_range(issued, since, until):
+            continue
+        text = f"LGBl. {lid[:4]} Nr. {int(lid[4:7])}: {text}"
+        if nrs[0] in out:                      # кілька повідомлень про одне рішення — один кандидат
+            out[nrs[0]]["text_inline"] += "\n" + text
+            continue
+        pf = "merits" if re.search(r"verfassungswidrig", text, re.I) else "check"
+        c = cand("LI", f"StGH {nrs[0]}", to_date(dec.group(1)), title, f"{LGBL}/{lid}", doc_url=f"{LGBL}/html/{lid}",
+                 kind="Urteil", prefilter=pf, reason="урядовий вісник: норму скасовано чи визнано неконституційною рішенням StGH; "
+                 "мотивів у віснику немає", text=text, source="Landesgesetzblatt (gesetze.li)", lang="de")
+        c["published"], c["visnyk"] = iso(issued), True
+        if len(nrs) > 1:
+            c["number"] = "StGH " + ", ".join(nrs)
+        out[nrs[0]] = c
+    return out
+
+
+def _li_urteile(since):
     """Перелік важливих рішень на stgh.li: номер, ключові слова і посилання — з одного рядка таблиці.
     Самих рішень (gerichtsentscheide.li) не завантажуємо — заборона robots.txt; PDF від власника приймає obrobka.py pdf."""
     st, page = fetch("https://www.stgh.li/urteile")
     if st != 200:
         raise RuntimeError(f"stgh.li HTTP {st}")
-    out, rows = [], 0
+    out, rows = {}, 0
     for tr in re.findall(r"<tr\b.*?</tr>", page, re.S | re.I):
         m = re.search(r'href="(https://(?:www\.)?gerichtsentscheide\.li/default\.aspx\?z=[^"]+)"[^>]*>\s*(\d{4}/\d+)\s*<', tr)
         if not m:
@@ -801,12 +853,33 @@ def collect_LI(since, until):
             continue
         cells = re.findall(r"<td\b[^>]*>(.*?)</td>", tr[m.end():], re.S | re.I)
         kw = one_line(cells[0]) if cells else ""
-        out.append(cand("LI", f"StGH {nr}", "", kw, href, kind="Urteil/Beschluss", prefilter="check",
-                        reason="перевірити: Normenkontrolle чи індивідуальна скарга; є лише ключові слова (текст — obrobka.py pdf)",
-                        text=f"Stichworte: {kw}", source="stgh.li", lang="de"))
+        out[nr] = cand("LI", f"StGH {nr}", "", kw, href, kind="Urteil/Beschluss", prefilter="check",
+                       reason="перевірити: Normenkontrolle чи індивідуальна скарга; є лише ключові слова (текст — obrobka.py pdf)",
+                       text=f"Stichworte: {kw}", source="stgh.li", lang="de")
     if not rows:
         raise RuntimeError("stgh.li: рядків з рішеннями не знайдено — змінилася розмітка сторінки")
     return out
+
+
+def collect_LI(since, until):
+    """Урядовий вісник (скасовані норми, з текстом скасування) + перелік stgh.li (лише ключові слова)."""
+    WARNINGS.pop("LI", None)
+    found, errors = {}, []
+    for part in (lambda: _li_urteile(since), lambda: _li_visnyk(since, until)):
+        try:
+            got = part()
+        except RuntimeError as e:
+            errors.append(str(e))
+            continue
+        for nr, c in got.items():
+            if nr in found:                    # рішення є в обох джерелах: основа — вісник, ключові слова — зі stgh.li
+                c["text_inline"] = found[nr]["text_inline"] + "\n" + c["text_inline"]
+            found[nr] = c
+    if len(errors) == 2:
+        raise RuntimeError("; ".join(errors))
+    if errors:
+        WARNINGS["LI"] = "; ".join(errors + [WARNINGS["LI"]] if "LI" in WARNINGS else errors)
+    return list(found.values())
 
 
 # ---------------------------------------------------------------- Ізраїль: API пошуку рішень
