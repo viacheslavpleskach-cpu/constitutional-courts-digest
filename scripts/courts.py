@@ -52,6 +52,9 @@ def cand(court, number, d, title, url, doc_url="", kind="", prefilter="check", r
             "prefilter": prefilter, "reason": reason, "text_inline": text, "source": source, "lang": lang}
 
 
+POCHATOK = date(2026, 6, 1)    # з цієї дати рішення потрапляють до дайджесту
+
+
 def in_range(d, since, until):
     return d is not None and since <= d <= until
 
@@ -836,6 +839,56 @@ def _li_visnyk(since, until):
     return out
 
 
+CODICES = "https://codices.coe.int/api"
+
+
+def _li_codices(since, until):
+    """CODICES Венеційської комісії: повні німецькі тексти вибраних рішень StGH. Précis з'являються із запізненням на
+    місяці, тому період — за датою рішення від початку дайджесту, а не від since. Самих précis не зберігаємо.
+    Лише доповнення рішень, відомих з вісника чи stgh.li: якщо такого id у базі немає, collect.py його пропускає."""
+    h = {"Accept": "application/json"}
+    body = {"Text": "", "Type": "PRECIS", "Country": "lie", "ReferenceCode": "", "StartDate": str(min(since, POCHATOK)),
+            "EndDate": str(until), "Page": 0, "Size": 100, "CountryFilterList": [], "ThesaurusFilterList": [], "TreePathList": []}
+    st, txt = fetch(CODICES + "/search", data=body, headers=h, pause=1.2)
+    if st != 200:
+        raise RuntimeError(f"codices.coe.int HTTP {st}")
+    out = {}
+    for r in json.loads(txt).get("searchResult") or []:
+        m = re.match(r"\s*(LIE[- ]\S+)\s+(\d{2}\.\d{2}\.\d{4})\s+(.*)", r.get("title") or "")
+        d, nrs = (to_date(m.group(2)), _li_nr(m.group(3))) if m else (None, [])
+        if r.get("type") != "PRECIS" or not nrs or not in_range(d, min(since, POCHATOK), until):
+            continue
+        st, txt = fetch(f"{CODICES}/precis/{r['id']}", headers=h, pause=1.2)
+        paths = re.findall(r'"(ger[/\\]+lie[/\\]+[^"]+\.html?)"', txt, re.I) if st == 200 else []
+        if not paths:
+            continue                           # précis без німецького тексту дайджесту нічого не додає
+        url = f"{CODICES}/staticFiles/" + re.sub(r"[/\\]+", "/", paths[0]).lower()
+        st, doc = fetch(url, pause=1.2)
+        if st != 200:
+            WARNINGS["LI"] = f"повний текст {m.group(1)} з CODICES не завантажено (HTTP {st})"
+            continue
+        spruch = li_rozbir(strip_html(doc))["spruch"]
+        c = cand("LI", f"StGH {nrs[0]}", d, f"StGH {nrs[0]}", f"https://codices.coe.int/codices/documents/precis/{r['id']}",
+                 doc_url=url, kind="Urteil/Beschluss", prefilter="check",
+                 reason="є повний текст (CODICES): перевірити, чи оцінював суд конституційність норми",
+                 text=f"Spruch: {spruch or '[не розпізнано — див. текст]'}", source="CODICES (codices.coe.int)", lang="de")
+        # нових карток з CODICES не додаємо (рішення власника, реєстр пропозицій № 44) — лише доповнюємо відомі рішення
+        c["codices"], c["lyshe_dopovnyty"] = m.group(1), True
+        out[nrs[0]] = c
+    return out
+
+
+def li_rozbir(text):
+    """Дата й резолютивна частина (Spruch) з тексту рішення StGH."""
+    m = re.search(r"Sitzung\s+vom\s+(\d{1,2}\.\s*[A-Za-zä]+\s+20\d\d)", text) or \
+        re.search(r"Vaduz,\s+den\s+(\d{1,2}\.\s*[A-Za-zä]+\s+20\d\d)", text)
+    d = to_date(re.sub(r"\s+", " ", m.group(1))) if m else None
+    sachverhalt = r"\s*".join("SACHVERHALT")
+    sp = re.search(r"(?:zu\s+Recht\s+erkannt|beschlossen|entschieden)\s*:(.*?)\n\s*(?:" + sachverhalt +
+                   r"|Sachverhalt|TATBESTAND|BEGRÜNDUNG)\b", text, re.S)
+    return {"date": iso(d), "spruch": re.sub(r"\s+", " ", sp.group(1)).strip() if sp else ""}
+
+
 def _li_urteile(since):
     """Перелік важливих рішень на stgh.li: номер, ключові слова і посилання — з одного рядка таблиці.
     Самих рішень (gerichtsentscheide.li) не завантажуємо — заборона robots.txt; PDF від власника приймає obrobka.py pdf."""
@@ -862,20 +915,25 @@ def _li_urteile(since):
 
 
 def collect_LI(since, until):
-    """Урядовий вісник (скасовані норми, з текстом скасування) + перелік stgh.li (лише ключові слова)."""
+    """Урядовий вісник (скасовані норми, з текстом скасування) + перелік stgh.li (лише ключові слова) + CODICES (тексти)."""
     WARNINGS.pop("LI", None)
     found, errors = {}, []
-    for part in (lambda: _li_urteile(since), lambda: _li_visnyk(since, until)):
+    for part in (lambda: _li_urteile(since), lambda: _li_visnyk(since, until), lambda: _li_codices(since, until)):
         try:
             got = part()
         except RuntimeError as e:
             errors.append(str(e))
             continue
         for nr, c in got.items():
+            if nr in found and c.get("codices"):   # повний текст доповнює те, що дали вісник чи stgh.li
+                f = found[nr]
+                f["text_inline"] += "\n" + c["text_inline"]
+                f.update(doc_url=c["doc_url"], codices=c["codices"], date=f["date"] or c["date"], reason=c["reason"])
+                continue
             if nr in found:                    # рішення є в обох джерелах: основа — вісник, ключові слова — зі stgh.li
                 c["text_inline"] = found[nr]["text_inline"] + "\n" + c["text_inline"]
             found[nr] = c
-    if len(errors) == 2:
+    if len(errors) == 3:
         raise RuntimeError("; ".join(errors))
     if errors:
         WARNINGS["LI"] = "; ".join(errors + [WARNINGS["LI"]] if "LI" in WARNINGS else errors)

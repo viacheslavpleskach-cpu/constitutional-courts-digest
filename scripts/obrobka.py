@@ -28,8 +28,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import (CACHE, DATA, ROOT, VYTRATY, blocked, est_tokens, fetch, log_cost, now_iso, pdf_to_text,  # noqa: E402
-                    read_jsonl, robots_zaborona, safe_name, strip_html, to_date, write_jsonl)
-from courts import COURTS  # noqa: E402
+                    read_jsonl, robots_zaborona, safe_name, strip_html, write_jsonl)
+from courts import COURTS, li_rozbir  # noqa: E402
 
 KANDYDATY = DATA / "kandydaty.jsonl"
 RISHENNIA = DATA / "rishennia.jsonl"
@@ -286,17 +286,6 @@ def cmd_dodaty(a):
 
 
 LI_NR = re.compile(r"(?<!\d)(20\d\d)[/_. -](\d{1,3})(?!\d)")
-
-
-def li_rozbir(text: str) -> dict:
-    """Дата й резолютивна частина (Spruch) з тексту рішення StGH."""
-    m = re.search(r"Sitzung\s+vom\s+(\d{1,2}\.\s*[A-Za-zä]+\s+20\d\d)", text) or \
-        re.search(r"Vaduz,\s+den\s+(\d{1,2}\.\s*[A-Za-zä]+\s+20\d\d)", text)
-    d = to_date(re.sub(r"\s+", " ", m.group(1))) if m else None
-    sachverhalt = r"\s*".join("SACHVERHALT")
-    sp = re.search(r"(?:zu\s+Recht\s+erkannt|beschlossen|entschieden)\s*:(.*?)\n\s*(?:" + sachverhalt +
-                   r"|Sachverhalt|TATBESTAND|BEGRÜNDUNG)\b", text, re.S)
-    return {"date": d.isoformat() if d else "", "spruch": re.sub(r"\s+", " ", sp.group(1)).strip() if sp else ""}
 
 
 def cmd_pdf(a):

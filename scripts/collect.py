@@ -37,6 +37,20 @@ def update_existing(old: dict, c: dict) -> bool:
         old["status"], old["text_updated"] = "new", now_iso()
         (ROOT / "cache" / "teksty" / (safe_name(old["id"]) + ".txt")).unlink(missing_ok=True)
         return True
+    if c.get("codices") and not old.get("codices") and not old.get("text_pdf"):
+        # LI: у CODICES з'явився повний текст — повернути на розгляд; наявну картку доповнити мотивами
+        spruch = c["text_inline"][c["text_inline"].rfind("Spruch: "):]
+        old["text_inline"] = ((old.get("text_inline") or "") + "\n" + spruch).strip()
+        old["doc_url"], old["codices"], old["date"] = c["doc_url"], c["codices"], old.get("date") or c["date"]
+        old["reason"] = c["reason"]
+        if old.get("status") == "done":
+            old["reason"] = "картка за вісником уже в дайджесті: доповнити її мотивами з повного тексту (include з тим самим id)"
+        for k in ("postponed", "reject_reason"):
+            if old.get(k):
+                old[k + "_before"] = old.pop(k)
+        old["status"], old["text_updated"] = "new", now_iso()
+        (ROOT / "cache" / "teksty" / (safe_name(old["id"]) + ".txt")).unlink(missing_ok=True)
+        return True
     for k in ("url", "title_orig"):
         if c.get(k) and not old.get(k):
             old[k] = c[k]
@@ -87,6 +101,8 @@ def main() -> int:
                 if update_existing(base[c["id"]], c):
                     refreshed += 1
                 continue
+            if c.get("lyshe_dopovnyty"):
+                continue
             c["status"] = "new" if c["prefilter"] != "excluded" else "excluded"
             base[c["id"]] = c
             added += 1
@@ -109,7 +125,7 @@ def main() -> int:
     if a.nas and Path(a.nas).exists():
         # уся стрічка NAS від початку наповнення: наявних кандидатів доповнюємо текстом незалежно від періоду,
         # нових додаємо лише з дат періоду
-        got = courts.from_nas(a.nas, min(since, date(2026, 6, 1)), until)
+        got = courts.from_nas(a.nas, min(since, courts.POCHATOK), until)
         added = 0
         for c in got:
             if c["id"] in base:

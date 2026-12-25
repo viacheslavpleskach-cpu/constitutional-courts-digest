@@ -2,6 +2,7 @@
 
 Запуск: python3 -I tests/test_collect_li.py
 """
+import json
 import sys
 import tempfile
 from argparse import Namespace
@@ -45,10 +46,22 @@ def doc_ok(lid):
                  "aufgehoben.</body></html>")
 
 
-def site(urteile=(200, PAGE), lgbl=(200, LGBL), doc=None):
+COD = "https://codices.coe.int/api"
+GER = ("<p>hat in der Sitzung vom 1. September 2026</p><p>zu Recht erkannt:</p><p>1. Aufgehoben.</p>\n<p>SACHVERHALT</p>"
+       "<p>1. Lang.</p>")
+
+
+def search(*titles):
+    return 200, json.dumps({"searchResult": [{"id": f"id{i}", "type": "PRECIS", "title": t} for i, t in enumerate(titles)]})
+
+
+def site(urteile=(200, PAGE), lgbl=(200, LGBL), doc=None, cod=(200, '{"searchResult": []}')):
     def f(url, **k):
         if "stgh.li" in url:
             return urteile
+        if url.startswith(COD):
+            return (cod if url.endswith("/search") else (200, GER) if "/staticFiles/" in url else
+                    (200, '{"path": "GER/LIE/Abc-1.html"}'))
         return (doc or doc_ok(url[-10:-3])) if "/chrono/html/" in url else lgbl
     return f
 
@@ -71,7 +84,7 @@ courts.fetch = site(urteile=(503, ""))
 assert len(courts.collect_LI(since, until)) == 1 and "stgh.li HTTP 503" in courts.WARNINGS["LI"]
 courts.fetch = site(lgbl=(200, "<p>neu</p>"))
 assert len(courts.collect_LI(since, until)) == 2 and "розмітка" in courts.WARNINGS["LI"]
-courts.fetch = site(urteile=(200, "<p>neu</p>"), lgbl=(500, ""))
+courts.fetch = site(urteile=(200, "<p>neu</p>"), lgbl=(500, ""), cod=(503, ""))
 try:
     courts.collect_LI(since, until)
     raise AssertionError("очікувалася помилка")
@@ -86,6 +99,33 @@ assert collect.update_existing(old, v) and old["status"] == "new" and old["prefi
 assert old["reject_reason_before"] and old["title_orig"] == v["title_orig"]
 old["status"] = "rejected"
 assert not collect.update_existing(old, v) and old["status"] == "rejected"
+
+# 2б) CODICES: повний текст доповнює вісник; рішення до початку дайджесту не береться; кандидат відкривається один раз
+courts.fetch = site(cod=search("LIE-2026-3-001 01.09.2026 StGH 2026/017 ", "LIE-2026-1-001 31.03.2026 StGH 2025/134 "))
+got2 = courts.collect_LI(since, until)
+full = {c["id"]: c for c in got2}
+assert "LI:StGH 2025/134" not in full and len(got2) == 3 and "LI" not in courts.WARNINGS
+f17 = full["LI:StGH 2026/017"]
+assert f17["doc_url"] == COD + "/staticFiles/ger/lie/abc-1.html" and f17["visnyk"] and f17["prefilter"] == "merits"
+assert "LGBl. 2026 Nr. 409" in f17["text_inline"] and f17["text_inline"].endswith("Spruch: 1. Aufgehoben.")
+karta = dict(v, status="done")
+assert collect.update_existing(karta, f17) and karta["status"] == "new" and "доповнити" in karta["reason"]
+assert karta["text_inline"].count("LGBl. 2026 Nr. 409") == 1 and karta["text_inline"].endswith("Spruch: 1. Aufgehoben.")
+karta["status"] = "done"
+assert not collect.update_existing(karta, f17) and karta["status"] == "done"
+pdf = dict(got[0], id=v["id"], status="rejected", text_pdf="x", visnyk=True)
+assert not collect.update_existing(pdf, f17) and pdf["status"] == "rejected"
+courts.fetch = site(cod=search("LIE-2026-3-002 01.09.2026 StGH 2026/099 "))
+only = [c for c in courts.collect_LI(since, until) if c["number"] == "StGH 2026/099"]
+assert only and only[0]["lyshe_dopovnyty"] and not any(c.get("lyshe_dopovnyty") for c in got2)
+with tempfile.TemporaryDirectory() as td:      # нового кандидата з самого CODICES collect.py не створює
+    collect.KANDYDATY, collect.log_cost = Path(td) / "k.jsonl", lambda *a, **k: None
+    sys.argv = ["collect.py", "--since", "2026-12-01", "--until", "2026-12-25", "--courts", "LI", "--run", "t"]
+    collect.main()
+    ids = {c["id"] for c in collect.read_jsonl(collect.KANDYDATY)}
+    assert "LI:StGH 2026/017" in ids and "LI:StGH 2026/099" not in ids
+courts.fetch = site(cod=(503, ""))
+assert len(courts.collect_LI(since, until)) == 3 and "codices" in courts.WARNINGS["LI"]
 
 # 3) з gerichtsentscheide.li нічого не завантажується
 assert robots_zaborona(Z + "x") and robots_zaborona("https://www.gerichtsentscheidungen.li/")
