@@ -346,8 +346,12 @@ def cmd_pdf(a):
 
 def cmd_sajt(a):
     rish = read_jsonl(RISHENNIA)
+    f = DATA / "codices.json"
+    cod = json.loads(f.read_text(encoding="utf-8")) if f.exists() else {}
     for r in rish:
         r["pryntsypy"] = pryntsypy(r.get("keywords_uk"))
+        if cod.get(r["id"]):            # précis CODICES: посилання й рубрики (codices_zviazky.py)
+            r["codices"] = cod[r["id"]]
     meta = {"updated": date.today().isoformat(), "since": a.since, "last_run": a.run, "count": len(rish),
             "repo": a.repo, "author": "В'ячеслав Плескач"}
     out = ROOT / "docs" / "dani.json"
