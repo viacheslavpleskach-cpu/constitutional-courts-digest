@@ -1151,5 +1151,24 @@ def from_nas(feed_path, since, until):
     return out
 
 
+SI_ZASTII_DNIV = 10
+
+
+def nas_uvaha(feed_path, sogodni):
+    """Застій джерела SI за записом «SI:stan» стрічки NAS: текст попередження або порожній рядок."""
+    try:
+        recs = json.loads(open(feed_path, encoding="utf-8").read())
+    except (OSError, ValueError):
+        return "УВАГА: стрічку NAS не прочитано"
+    stan = next((r for r in recs if r.get("id") == "SI:stan"), None)
+    if not stan:
+        return "УВАГА: SI — на NAS збирач, старіший за 0.8 (немає запису SI:stan): оновити court_collector.py"
+    dniv = (sogodni - date.fromisoformat(stan["nova"][:10])).days
+    if dniv > SI_ZASTII_DNIV:
+        return (f"УВАГА: SI — {dniv} дн. немає жодної нової публікації PISRS "
+                f"(остання — № {stan.get('nomer') or 'невідомо'}): перевірити збирач NAS")
+    return ""
+
+
 COLLECTORS = {k: globals()[f"collect_{k}"] for k in
               ["AT", "IT", "DE", "CZ", "EE", "BA", "BG", "FR", "CA", "ZA", "PT", "HR", "AZ", "AM", "LI", "IL", "NO", "LT"]}

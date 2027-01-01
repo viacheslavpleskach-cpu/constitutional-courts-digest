@@ -73,7 +73,7 @@ def main() -> int:
     ap.add_argument("--since", required=True)
     ap.add_argument("--until", default=date.today().isoformat())
     ap.add_argument("--courts", default="")
-    ap.add_argument("--nas", default="", help="шлях до feed.json зі збирача NAS (RO, MD, LV)")
+    ap.add_argument("--nas", default="", help="шлях до feed.json зі збирача NAS (RO, MD, LV, SI)")
     ap.add_argument("--run", default=now_iso()[:16].replace(":", ""))
     a = ap.parse_args()
     since, until = date.fromisoformat(a.since), date.fromisoformat(a.until)
@@ -136,7 +136,8 @@ def main() -> int:
                 c["collected_at"], c["status"] = now_iso(), "new"
                 base[c["id"]] = c
                 added += 1
-        report.append(("NAS", len(got), added, {"merits": 0, "check": len(got), "excluded": 0}, 0, ""))
+        report.append(("NAS", len(got), added, {"merits": 0, "check": len(got), "excluded": 0}, 0,
+                       courts.nas_uvaha(a.nas, date.today())))
         log_cost(a.run, "zbir", "NAS", "", symvoly=sum(len(c.get("text_inline") or "") for c in got),
                  prymitka=f"знайдено {len(got)}, нових {added}")
 

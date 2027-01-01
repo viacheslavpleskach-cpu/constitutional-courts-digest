@@ -11,6 +11,9 @@ court_collector.py — збирач новин і рішень конститу�
   SI  Ustavno sodišče — офіційний вісник Uradni list RS на PISRS (з 01.03.2026 кожна публікація — окремий
       PDF pisrs.si/api/uradni-list/objava/uРРРРNNNN.pdf); зберігаються лише odločbe U-I. Для читання PDF
       потрібен пакет pypdf (pip install pypdf); без нього джерело SI пропускається з записом у журналі.
+      Нумерація щороку починається з 1; у січні спершу дочитується кінець попереднього року. На ще не виданий
+      номер PISRS відповідає HTTP 500. Якщо понад SI_ZASTII_DNIV днів немає жодної нової публікації — «УВАГА»
+      в журналі; той самий стан (запис «SI:stan» у feed.json) читає хмарна задача.
 
 Крім pypdf — лише стандартна бібліотека Python 3.8+. Звичайні HTTP-запити, без обходу захисту.
 
@@ -42,7 +45,7 @@ from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 
-UA = "Mozilla/5.0 (compatible; CourtMonitor/0.7; personal legal research)"
+UA = "Mozilla/5.0 (compatible; CourtMonitor/0.8; personal legal research)"
 TIMEOUT = 40
 PAUSE_SEC = 5            # пауза між запитами до одного сайту
 KEEP_DAYS = 120          # скільки днів зберігати у feed.json
@@ -372,7 +375,8 @@ def _lv_page(rec):
         rec.pop("note", None)
 
 
-SI_START = 760          # перший номер публікації 2026 року для догортання (≈ середина травня)
+SI_START = {2026: 760}  # рік → перший номер для догортання (760 ≈ середина травня 2026); решта років — з № 1
+SI_ZASTII_DNIV = 10     # стільки днів без жодної нової публікації — попередження
 SI_PER_RUN = 300        # максимум PDF за запуск
 SI_MISS_STOP = 6        # стільки 404 поспіль — кінець опублікованого
 SI_MONTHS = {"januarja": 1, "februarja": 2, "marca": 3, "aprila": 4, "maja": 5, "junija": 6, "julija": 7,
@@ -387,14 +391,21 @@ def _si_text(raw: bytes) -> str:
 
 
 def src_si(seen: set):
+    """Поточний рік; у січні спершу — публікації попереднього року, видані після останнього запуску."""
     try:
         import pypdf  # noqa: F401
     except ImportError:
         log("SI: пакет pypdf не встановлено — Словенію пропущено (див. команду запуску в шапці файлу)")
         return []
-    year = datetime.now().year
+    now, out = datetime.now(), []
+    if now.month == 1 and any(x.startswith(f"SI:{now.year - 1}:") for x in seen):
+        out += _si_rik(seen, now.year - 1)
+    return out + _si_rik(seen, now.year)
+
+
+def _si_rik(seen: set, year: int):
     done = [int(x.split(":")[2]) for x in seen if x.startswith(f"SI:{year}:")]
-    n = (max(done) + 1) if done else SI_START
+    n = (max(done) + 1) if done else SI_START.get(year, 1)
     out, misses, fetched = [], 0, 0
     while misses < SI_MISS_STOP and fetched < SI_PER_RUN:
         url = f"https://pisrs.si/api/uradni-list/objava/u{year}{n:04d}.pdf"
@@ -428,8 +439,23 @@ def src_si(seen: set):
                         "rss_summary": "", "rss_fulltext": "", "pdf_links": [url], "page_text": text[:TEXT_LIMIT]})
         n += 1
     found = sum(1 for r in out if r["kind"] != "службовий")
-    log(f"SI: переглянуто публікацій {fetched} (до № {n - 1}), рішень U-I {found}")
+    log(f"SI: {year} рік — переглянуто публікацій {fetched} (до № {n - 1}), рішень U-I {found}")
     return [r for r in out if r["kind"] == "службовий" or r.get("date", "") >= BACKFILL_SINCE]
+
+
+def si_stan(state: dict, recs: list, now: datetime) -> dict:
+    """Запис «SI:stan» для feed.json: коли востаннє з'явилася нова публікація і який номер останній."""
+    nomery = [tuple(map(int, r["id"].split(":")[1:])) for r in recs if r.get("kind") == "службовий"]
+    stan = state.get("_si_stan") or {"nova": now.isoformat(timespec="seconds"), "nomer": ""}
+    if nomery:
+        stan = {"nova": now.isoformat(timespec="seconds"), "nomer": "{}/{}".format(*max(nomery)[::-1])}
+    state["_si_stan"] = stan
+    dniv = (now - datetime.fromisoformat(stan["nova"])).days
+    if dniv > SI_ZASTII_DNIV:
+        log(f"SI: УВАГА — {dniv} дн. немає жодної нової публікації (остання — № {stan['nomer'] or 'невідомо'}); "
+            "перевірити номер наступної публікації на pisrs.si")
+    return {"id": "SI:stan", "court": "SI", "kind": "службовий", "title": "", "date": "", "url": "", **stan,
+            "fetched_at": now.isoformat(timespec="seconds")}
 
 
 def refill(feed: list, limit: int = 25) -> int:
@@ -487,7 +513,7 @@ def run_once() -> int:
     state = load_json(STATE_FILE, {})
     feed = migrate(state, load_json(FEED_FILE, []))
     now = datetime.now(timezone.utc)
-    new_all = []
+    new_all, stan_si = [], None
     for code, fn in SOURCES:
         seen = set(state.get(code, []))
         try:
@@ -500,6 +526,8 @@ def run_once() -> int:
         new_all += recs
         state[code] = list(dict.fromkeys(list(seen) + [r["id"] for r in recs]))[-5000:]
         log(f"{code}: нових записів {len(recs)}")
+        if code == "SI":
+            stan_si = si_stan(state, recs, now)
         time.sleep(PAUSE_SEC)
 
     service = [r for r in new_all if r.get("kind") == "службовий"]
@@ -515,7 +543,7 @@ def run_once() -> int:
     filled = refill(feed)
     if filled:
         log(f"Донавантажено тексти сторінок: {filled}")
-    feed += new_all
+    feed = [r for r in feed if r.get("id") != "SI:stan"] + new_all + ([stan_si] if stan_si else [])
     FEED_FILE.write_text(json.dumps(feed, ensure_ascii=False, indent=1), encoding="utf-8")
     STATE_FILE.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
     if new_all:
