@@ -1,7 +1,9 @@
 """Спільні функції: HTTP, текст, дати, облік обсягів. Автор: В'ячеслав Плескач"""
+import base64
 import csv
 import gzip
 import html
+import http.client
 import json
 import re
 import socket
@@ -23,6 +25,16 @@ CACHE = ROOT / "cache"
 UA = "Mozilla/5.0 (compatible; CourtMonitor/0.3; constitutional-courts-digest; personal legal research)"
 TIMEOUT = 60
 _last_hit: dict = {}
+
+# Сайти, до яких проксі хмарної сесії встановлює лише частину з'єднань (BVerfG, замір 02.01.2027: 9 із 45, решта
+# обривається через ≈5 с під час TLS-рукостискання), а вже встановлене з'єднання працює без збоїв. Для них усі запити
+# йдуть одним постійним з'єднанням: шанс на обрив — один раз на запуск, а не на кожну сторінку.
+ODNE_ZIEDNANNIA = ("www.bundesverfassungsgericht.de",)
+ZIEDNANNIA_SPROB = 30          # спроб установити з'єднання (за 20 % вдалих — 99,9 %; найдовше ≈3,5 хв)
+ZIEDNANNIA_PAUZA = 2.0         # пауза між спробами, с
+ZIEDNANNIA_PEREPOCHYNOK = 600  # якщо всі спроби невдалі — стільки секунд лише по одній спробі на запит
+_ziednannia: dict = {}
+_nedostupni: dict = {}
 
 
 # Сайти, robots.txt яких забороняє автоматичне завантаження (Disallow: / для всіх; перевірено 26.12.2026):
@@ -54,8 +66,17 @@ def fetch(url: str, binary: bool = False, data=None, headers=None, pause: float 
     if data is not None:
         body = data if isinstance(data, bytes) else json.dumps(data).encode("utf-8")
         h.setdefault("Content-Type", "application/json;charset=UTF-8")
+    odne = body is None and host in ODNE_ZIEDNANNIA and url.startswith("https://")
     for attempt in range(retries + 1):
         polite(host, pause)
+        if odne:
+            st, raw, cs = _get_odnym(url, h)
+            if st in (429, 502, 503, 504) and attempt < retries:
+                time.sleep(10)
+                continue
+            if st != 200:
+                raw = b""
+            return st, (raw if binary else raw.decode(cs, errors="ignore"))
         try:
             req = urllib.request.Request(url, data=body, headers=h)
             with urllib.request.urlopen(req, timeout=TIMEOUT, context=ssl.create_default_context()) as r:
@@ -80,6 +101,82 @@ def fetch(url: str, binary: bool = False, data=None, headers=None, pause: float 
                 continue
             return _curl(url, binary, body, h)
     return 0, (b"" if binary else "")
+
+
+def _nove_ziednannia(host: str):
+    """HTTPS-з'єднання з host (через проксі середовища, якщо він заданий); TLS-сертифікат перевіряється."""
+    ctx = ssl.create_default_context()
+    proxy = "" if urllib.request.proxy_bypass(host) else urllib.request.getproxies().get("https", "")
+    if proxy:
+        p = urllib.parse.urlsplit(proxy if "://" in proxy else "http://" + proxy)
+        c = http.client.HTTPSConnection(p.hostname, p.port or 8080, timeout=TIMEOUT, context=ctx)
+        zah = {}
+        if p.username:
+            para = f"{urllib.parse.unquote(p.username)}:{urllib.parse.unquote(p.password or '')}"
+            zah["Proxy-Authorization"] = "Basic " + base64.b64encode(para.encode()).decode()
+        c.set_tunnel(host, 443, headers=zah)
+    else:
+        c = http.client.HTTPSConnection(host, timeout=TIMEOUT, context=ctx)
+    try:
+        c.connect()
+    except BaseException:
+        c.close()
+        raise
+    return c
+
+
+def _vstanovyty(host: str):
+    """Установити з'єднання, повторюючи спроби; None — не вдалося. Відмову проксі (403, 407) не повторюємо."""
+    vidpochynok = time.time() - _nedostupni.get(host, float("-inf")) < ZIEDNANNIA_PEREPOCHYNOK
+    sprob = 1 if vidpochynok else ZIEDNANNIA_SPROB
+    for i in range(sprob):
+        if i:
+            time.sleep(ZIEDNANNIA_PAUZA)
+        try:
+            c = _nove_ziednannia(host)
+        except ssl.SSLCertVerificationError:
+            break
+        except (OSError, http.client.HTTPException) as e:
+            if re.search(r"Tunnel connection failed: 40[37]", str(e)):
+                break
+            continue
+        _nedostupni.pop(host, None)
+        return c
+    if not vidpochynok:
+        _nedostupni[host] = time.time()
+    return None
+
+
+def _get_odnym(url: str, headers: dict, perekhodiv: int = 5):
+    """GET постійним з'єднанням → (status, тіло, кодування). status 0 — мережева помилка."""
+    u = urllib.parse.urlsplit(url)
+    host = u.netloc
+    for _ in range(3):             # сервер міг закрити з'єднання між запитами — тоді встановлюємо нове
+        c = _ziednannia.get(host) or _vstanovyty(host)
+        if c is None:
+            return 0, b"", "utf-8"
+        _ziednannia[host] = c
+        try:
+            c.request("GET", (u.path or "/") + ("?" + u.query if u.query else ""), headers=headers)
+            r = c.getresponse()
+            raw = r.read()
+            enc = (r.getheader("Content-Encoding") or "").lower()
+            if "gzip" in enc:
+                raw = gzip.decompress(raw)
+            elif "deflate" in enc:
+                raw = zlib.decompress(raw)
+        except (OSError, EOFError, zlib.error, http.client.HTTPException):
+            _ziednannia.pop(host).close()
+            continue
+        if r.will_close:
+            _ziednannia.pop(host).close()
+        kudy = r.getheader("Location")
+        if r.status in (301, 302, 303, 307, 308) and kudy and perekhodiv:
+            nova = urllib.parse.urljoin(url, kudy)
+            if urllib.parse.urlsplit(nova).netloc == host and nova.startswith("https://"):
+                return _get_odnym(nova, headers, perekhodiv - 1)
+        return r.status, raw, r.headers.get_content_charset() or "utf-8"
+    return 0, b"", "utf-8"
 
 
 def _curl(url, binary, body, headers):
