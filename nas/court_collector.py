@@ -25,17 +25,27 @@ court_collector.py — збирач новин і рішень конститу�
   state.json             — службовий: що вже бачили
   collector.log          — журнал
 
+Самооновлення (лише в режимі --loop): перед кожним запуском збирач бере свій файл з main публічного репозиторію
+constitutional-courts-digest — з коміту останнього успішного запуску «Тестів дайджесту» після push. Нова версія
+спершу проходить самоперевірку (--perevirka), попередня лишається як court_collector.py.bak. Якщо GitHub
+недоступний або перевірка не пройшла, працює чинна версія; понад ZBII_DNIV дні поспіль — «УВАГА» (запис «NAS:stan»).
+Ручні зміни файла на NAS буде перезаписано; вимкнути оновлення — ключ --bez-onovlennia.
+
 Запуск один раз:   python court_collector.py
 Запуск у циклі:    python court_collector.py --loop 12      (кожні 12 годин)
 У Docker з pypdf:  sh -c "pip install -q --root-user-action=ignore pypdf && python court_collector.py --loop 12"
 """
 import argparse
 import gzip
+import hashlib
 import html
 import json
+import os
 import re
+import shutil
 import socket
 import ssl
+import subprocess
 import sys
 import time
 import urllib.error
@@ -47,7 +57,8 @@ from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 
-UA = "Mozilla/5.0 (compatible; CourtMonitor/0.9; personal legal research)"
+VERSIIA = "0.10"
+UA = f"Mozilla/5.0 (compatible; CourtMonitor/{VERSIIA}; personal legal research)"
 TIMEOUT = 40
 PAUSE_SEC = 5            # пауза між запитами до одного сайту
 KEEP_DAYS = 120          # скільки днів зберігати у feed.json
@@ -59,6 +70,9 @@ OUT = BASE / "out"
 STATE_FILE = OUT / "state.json"
 FEED_FILE = OUT / "feed.json"
 LOG_FILE = OUT / "collector.log"
+SVII_FAIL = Path(__file__).resolve()
+SVII_SHA = hashlib.sha256(SVII_FAIL.read_bytes()).hexdigest()      # версія, яка зараз виконується
+REPO = "viacheslavpleskach-cpu/constitutional-courts-digest"
 
 NS = {"content": "http://purl.org/rss/1.0/modules/content/", "dc": "http://purl.org/dc/elements/1.1/"}
 
@@ -504,6 +518,52 @@ def refill(feed: list, limit: int = 25) -> int:
     return n
 
 
+# ----------------------------------------------------------------- самооновлення
+def onovyty() -> bool:
+    """Замінити свій файл версією, що пройшла «Тести дайджесту». True — файл нової версії на місці, треба перезапуститися."""
+    ZBII.pop("NAS", None)
+    try:
+        st, txt, _ = fetch(f"https://api.github.com/repos/{REPO}/actions/workflows/testy.yml/runs"
+                           "?branch=main&event=push&status=success&per_page=20")
+        if st != 200:
+            raise RuntimeError(f"GitHub API: {prychyna(st)}")
+        # лише push у main самого репозиторію: запуски з чужих копій (fork) чи ручні не враховуються
+        runs = [r for r in json.loads(txt)["workflow_runs"]
+                if r["event"] == "push" and r["head_branch"] == "main" and r["conclusion"] == "success"
+                and r["head_repository"]["full_name"] == REPO]
+        if not runs:
+            raise RuntimeError("немає успішних запусків тестів")
+        komit = max(runs, key=lambda r: r["run_number"])["head_sha"]
+        if not re.fullmatch(r"[0-9a-f]{40}", komit):
+            raise RuntimeError("неочікуваний номер коміту")
+        st, raw, _ = fetch(f"https://raw.githubusercontent.com/{REPO}/{komit}/nas/court_collector.py", binary=True)
+        if st != 200:
+            raise RuntimeError(f"файл не завантажено: {prychyna(st)}")
+        if hashlib.sha256(raw).hexdigest() == SVII_SHA:
+            return False
+        novyi = SVII_FAIL.with_name("court_collector.new.py")
+        try:
+            novyi.write_bytes(raw)
+            r = subprocess.run([sys.executable, "-I", str(novyi), "--perevirka"], capture_output=True, text=True, timeout=60)
+            m = re.fullmatch(r"OK (\S+)", r.stdout.strip())
+            if r.returncode or not m:
+                raise RuntimeError(f"версія {komit[:7]} не пройшла самоперевірку")
+            shutil.copy2(SVII_FAIL, SVII_FAIL.with_name("court_collector.py.bak"))
+            shutil.copymode(SVII_FAIL, novyi)
+            try:
+                os.replace(novyi, SVII_FAIL)
+            except OSError:                       # файл змонтовано окремо — замінити вміст на місці
+                SVII_FAIL.write_bytes(raw)
+        finally:
+            novyi.unlink(missing_ok=True)
+        log(f"Оновлення: {VERSIIA} → {m[1]} (коміт {komit[:7]}), перезапуск")
+        return True
+    except Exception as e:  # збій оновлення не повинен зупиняти збір
+        ZBII["NAS"] = str(e) if type(e) is RuntimeError else f"помилка {type(e).__name__}"
+        log(f"Оновлення не вдалося: {ZBII['NAS']}; працює версія {VERSIIA}")
+        return False
+
+
 SOURCES = [("RO", src_ro), ("MD", src_md), ("LV", src_lv), ("SI", src_si)]
 
 
@@ -561,6 +621,8 @@ def run_once() -> int:
         stany.append(si_stan(state, recs, now) if code == "SI" else dzherelo_stan(code, state, now))
         time.sleep(PAUSE_SEC)
 
+    stany.append({**dzherelo_stan("NAS", state, now), "versiia": VERSIIA, "sha": SVII_SHA[:12]})
+
     service = [r for r in new_all if r.get("kind") == "службовий"]
     new_all = [r for r in new_all if r.get("kind") != "службовий"]
     for r in service:
@@ -589,11 +651,19 @@ def run_once() -> int:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--loop", type=float, default=0, help="повторювати кожні N годин")
+    ap.add_argument("--bez-onovlennia", action="store_true", help="не оновлювати збирач з GitHub")
+    ap.add_argument("--perevirka", action="store_true", help="лише перевірити, що файл запускається, і вивести версію")
     a = ap.parse_args()
+    if a.perevirka:
+        print("OK", VERSIIA)
+        return 0
     if not a.loop:
         run_once()
         return 0
     while True:
+        OUT.mkdir(exist_ok=True)
+        if not a.bez_onovlennia and onovyty():
+            os.execv(sys.executable, [sys.executable, str(SVII_FAIL)] + sys.argv[1:])
         try:
             run_once()
         except Exception as e:

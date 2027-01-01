@@ -1163,8 +1163,8 @@ def nas_uvaha(feed_path, sogodni):
         return "УВАГА: стрічку NAS не прочитано"
     stany = {r["court"]: r for r in recs if r.get("id", "").endswith(":stan")}
     uvahy = []
-    if not {"RO", "MD", "LV", "SI"} <= set(stany):
-        uvahy.append("збирач на NAS старіший за 0.9 — оновити court_collector.py")
+    if not {"RO", "MD", "LV", "SI", "NAS"} <= set(stany):
+        uvahy.append("збирач на NAS старіший за 0.10 — оновити court_collector.py вручну")
     if "SI" in stany:
         dniv = (sogodni - date.fromisoformat(stany["SI"]["nova"][:10])).days
         if dniv > SI_ZASTII_DNIV:
@@ -1176,6 +1176,11 @@ def nas_uvaha(feed_path, sogodni):
             mynulo = datetime.fromisoformat(r["fetched_at"]) - datetime.fromisoformat(r["vdalo"])
             if mynulo > timedelta(days=NAS_ZBII_DNIV):
                 uvahy.append(f"{code} — джерело не відповідає {mynulo.days} дн. ({r['zbii']}), нові рішення не надходять")
+    r = stany.get("NAS")
+    if r and r["zbii"]:
+        mynulo = datetime.fromisoformat(r["fetched_at"]) - datetime.fromisoformat(r["vdalo"])
+        if mynulo > timedelta(days=NAS_ZBII_DNIV):
+            uvahy.append(f"збирач NAS (версія {r.get('versiia', '?')}) не оновлюється {mynulo.days} дн. ({r['zbii']})")
     return "УВАГА: " + "; ".join(uvahy) if uvahy else ""
 
 

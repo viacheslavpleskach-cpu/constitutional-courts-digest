@@ -55,7 +55,7 @@ def zapusk(*zaraz, **zbii):
     cc.run_once()
     feed = json.loads(cc.FEED_FILE.read_text(encoding="utf-8"))
     stany = [r for r in feed if r["id"].endswith(":stan")]
-    assert sorted(r["court"] for r in stany) == ["LV", "MD", "RO", "SI"], stany     # по одному запису на джерело
+    assert sorted(r["court"] for r in stany) == ["LV", "MD", "NAS", "RO", "SI"], stany     # по одному запису на джерело
     assert courts.from_nas(cc.FEED_FILE, dt.date(2026, 6, 1), dt.date(2027, 12, 31)) == []
     return ({r["court"]: r for r in stany}, [x for x in LOG if "УВАГА" in x],
             courts.nas_uvaha(cc.FEED_FILE, dt.date(*zaraz[:3])))
