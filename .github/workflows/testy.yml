@@ -1,0 +1,44 @@
+# Офлайн-тести збирачів дайджесту: усі tests/test_*.py (новий файл тестів підхоплюється сам). Мережа тестам не потрібна.
+# Автор: В'ячеслав Плескач. З 02.01.2027.
+name: Тести дайджесту
+on:
+  push:
+    branches: [main]
+    paths:   # щотижневі коміти лише з даними (data/, docs/) тестів не запускають
+      - '.github/workflows/testy.yml'
+      - 'nas/**'
+      - 'scripts/**'
+      - 'tests/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  testy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - name: Усі набори тестів
+        run: |
+          shopt -s nullglob
+          testy=(tests/test_*.py)
+          [ ${#testy[@]} -gt 0 ] || { echo "::error::файлів tests/test_*.py не знайдено"; exit 1; }
+          zbii=0
+          for t in "${testy[@]}"; do
+            echo "::group::$t"
+            if python3 -I "$t"; then r=OK; else r=ЗБІЙ; fi
+            echo "::endgroup::"
+            echo "$r $t"
+            if [ "$r" != OK ]; then echo "::error file=$t::набір тестів не пройшов"; zbii=$((zbii+1)); fi
+          done
+          echo "Наборів: ${#testy[@]}, зі збоєм: $zbii"
+          [ "$zbii" -eq 0 ]
+      - name: Тести не змінили файлів репозиторію
+        run: |
+          git status --porcelain
+          [ -z "$(git status --porcelain)" ]

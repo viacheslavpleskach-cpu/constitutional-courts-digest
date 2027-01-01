@@ -20,6 +20,7 @@
 | `scripts/codices_zviazky.py` | Посилання й рубрики précis CODICES для наявних карток (держава + дата + номер) → `data/codices.json`; потрібен клон codices-indeks |
 | `scripts/common.py` | HTTP, текст, дати, облік витрат |
 | `nas/` | Збирач для NAS (Румунія, Молдова, Латвія, Словенія) і тестові скрипти доступності |
+| `tests/` | Офлайн-тести збирачів (`python3 -I tests/test_….py`); після push, що змінює `scripts/`, `nas/` чи `tests/`, їх усі запускає GitHub Actions — «Тести дайджесту» (`.github/workflows/testy.yml`) |
 | `data/kandydaty.jsonl` | Усі кандидати зі статусами: `new`, `done`, `rejected`, `excluded` |
 | `data/rishennia.jsonl` | Рішення, включені в дайджест (українські поля) |
 | `data/codices.json` | Précis CODICES карток дайджесту: код, адреса, рубрики тезауруса українською (тексти précis не копіюються) |
