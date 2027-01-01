@@ -69,7 +69,7 @@ assert zapusk((2027, 1, 5), {}, set())[0] == [(2027, 1)]
 with tempfile.TemporaryDirectory() as tmp:
     cc.OUT = Path(tmp)
     cc.STATE_FILE, cc.FEED_FILE = cc.OUT / "state.json", cc.OUT / "feed.json"
-    cc.SOURCES = [("SI", cc.src_si)]
+    cc.SOURCES = [(k, lambda seen: []) for k in ("RO", "MD", "LV")] + [("SI", cc.src_si)]
     cc.STATE_FILE.write_text(json.dumps({"_schema": cc.SCHEMA, "SI": ["SI:2026:2746"]}), encoding="utf-8")
 
     def povnyi(zaraz, ostanni):
@@ -95,9 +95,9 @@ with tempfile.TemporaryDirectory() as tmp:
     kand = courts.from_nas(cc.FEED_FILE, dt.date(2026, 6, 1), dt.date(2027, 1, 16))
     assert [(c["id"], c["date"]) for c in kand] == [("SI:U-I-1/27", "2027-01-07")], kand
 
-    # 4) стрічка збирача, старішого за 0.8, і нечитана стрічка
+    # 4) стрічка збирача, старішого за 0.9, і нечитана стрічка
     cc.FEED_FILE.write_text("[]", encoding="utf-8")
-    assert "старіший за 0.8" in courts.nas_uvaha(cc.FEED_FILE, dt.date(2027, 1, 16))
+    assert "старіший за 0.9" in courts.nas_uvaha(cc.FEED_FILE, dt.date(2027, 1, 16))
     assert "не прочитано" in courts.nas_uvaha(cc.OUT / "nemaie.json", dt.date(2027, 1, 16))
 
 print("test_nas_si: OK")

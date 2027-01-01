@@ -15,7 +15,7 @@ import re
 import time
 import urllib.parse
 import zipfile
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 from common import blocked, fetch, iso, one_line, strip_html, to_date
 
@@ -1151,23 +1151,32 @@ def from_nas(feed_path, since, until):
     return out
 
 
-SI_ZASTII_DNIV = 10
+SI_ZASTII_DNIV, NAS_ZBII_DNIV = 10, 3
 
 
 def nas_uvaha(feed_path, sogodni):
-    """Застій джерела SI за записом «SI:stan» стрічки NAS: текст попередження або порожній рядок."""
+    """Стан джерел NAS за записами «XX:stan» стрічки: текст попередження або порожній рядок.
+    SI — немає нових публікацій (збій і «ще не видано» PISRS не розрізняє); RO, MD, LV — джерело не відповідає."""
     try:
         recs = json.loads(open(feed_path, encoding="utf-8").read())
     except (OSError, ValueError):
         return "УВАГА: стрічку NAS не прочитано"
-    stan = next((r for r in recs if r.get("id") == "SI:stan"), None)
-    if not stan:
-        return "УВАГА: SI — на NAS збирач, старіший за 0.8 (немає запису SI:stan): оновити court_collector.py"
-    dniv = (sogodni - date.fromisoformat(stan["nova"][:10])).days
-    if dniv > SI_ZASTII_DNIV:
-        return (f"УВАГА: SI — {dniv} дн. немає жодної нової публікації PISRS "
-                f"(остання — № {stan.get('nomer') or 'невідомо'}): перевірити збирач NAS")
-    return ""
+    stany = {r["court"]: r for r in recs if r.get("id", "").endswith(":stan")}
+    uvahy = []
+    if not {"RO", "MD", "LV", "SI"} <= set(stany):
+        uvahy.append("збирач на NAS старіший за 0.9 — оновити court_collector.py")
+    if "SI" in stany:
+        dniv = (sogodni - date.fromisoformat(stany["SI"]["nova"][:10])).days
+        if dniv > SI_ZASTII_DNIV:
+            uvahy.append(f"SI — {dniv} дн. немає жодної нової публікації PISRS "
+                         f"(остання — № {stany['SI'].get('nomer') or 'невідомо'}), перевірити збирач NAS")
+    for code in ("RO", "MD", "LV"):
+        r = stany.get(code)
+        if r and r["zbii"]:
+            mynulo = datetime.fromisoformat(r["fetched_at"]) - datetime.fromisoformat(r["vdalo"])
+            if mynulo > timedelta(days=NAS_ZBII_DNIV):
+                uvahy.append(f"{code} — джерело не відповідає {mynulo.days} дн. ({r['zbii']}), нові рішення не надходять")
+    return "УВАГА: " + "; ".join(uvahy) if uvahy else ""
 
 
 COLLECTORS = {k: globals()[f"collect_{k}"] for k in

@@ -14,6 +14,8 @@ court_collector.py — збирач новин і рішень конститу�
       Нумерація щороку починається з 1; у січні спершу дочитується кінець попереднього року. На ще не виданий
       номер PISRS відповідає HTTP 500. Якщо понад SI_ZASTII_DNIV днів немає жодної нової публікації — «УВАГА»
       в журналі; той самий стан (запис «SI:stan» у feed.json) читає хмарна задача.
+  RO, MD, LV: якщо джерело не відповідає понад ZBII_DNIV дні — «УВАГА» в журналі; стан — записи «RO:stan»,
+      «MD:stan», «LV:stan» у feed.json.
 
 Крім pypdf — лише стандартна бібліотека Python 3.8+. Звичайні HTTP-запити, без обходу захисту.
 
@@ -45,7 +47,7 @@ from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 
-UA = "Mozilla/5.0 (compatible; CourtMonitor/0.8; personal legal research)"
+UA = "Mozilla/5.0 (compatible; CourtMonitor/0.9; personal legal research)"
 TIMEOUT = 40
 PAUSE_SEC = 5            # пауза між запитами до одного сайту
 KEEP_DAYS = 120          # скільки днів зберігати у feed.json
@@ -166,6 +168,12 @@ def parse_rss(xml_text: str):
 # ----------------------------------------------------------------- джерела
 BACKFILL_SINCE = "2026-06-01"   # до якої дати догортати стрічки під час першого запуску
 RO_BACKFILL_SINCE = BACKFILL_SINCE
+ZBII_DNIV = 3                   # стільки днів джерело RO, MD, LV може не відповідати без попередження
+ZBII = {}                       # код джерела → причина збою поточного запуску (заповнюють src_*, читає run_once)
+
+
+def prychyna(st: int) -> str:
+    return {0: "мережева помилка", 200: "перевірка браузера"}.get(st, f"HTTP {st}")
 
 
 def src_ro(seen: set):
@@ -176,10 +184,13 @@ def src_ro(seen: set):
         if st != 200 or is_blocked(txt):
             if page == 1:
                 log(f"RO: RSS недоступний (HTTP {st})")
+                ZBII["RO"] = prychyna(st)
                 return []
             break
         batch = list(parse_rss(txt))
         if not batch:
+            if page == 1:
+                ZBII["RO"] = "порожня стрічка RSS"
             break
         items += batch
         fresh = [b for b in batch if "RO:" + b["guid"] not in seen]
@@ -224,9 +235,13 @@ def src_md(seen: set):
     st, txt, _ = fetch(url)
     if st != 200 or is_blocked(txt):
         log(f"MD: RSS недоступний (HTTP {st})")
+        ZBII["MD"] = prychyna(st)
         return []
     out, fetched, ids = [], 0, []
-    for it in parse_rss(txt):
+    stritchka = list(parse_rss(txt))
+    if not stritchka:
+        ZBII["MD"] = "порожня стрічка RSS"
+    for it in stritchka:
         m = re.search(r"[?&]id=(\d+)", it["url"])
         if m and "idc=7" in it["url"]:
             ids.append(int(m.group(1)))
@@ -324,9 +339,12 @@ def src_lv(seen: set):
         if st != 200 or is_blocked(page):
             if pg == 0:
                 log(f"LV: список новин недоступний (HTTP {st})")
+                ZBII["LV"] = prychyna(st)
             break
         rows = page.split('<div class="views-row">')[1:]
         if not rows:
+            if pg == 0:
+                ZBII["LV"] = "порожній список новин (змінилася розмітка?)"
             break
         oldest, fresh = "9999", 0
         for row in rows:
@@ -458,6 +476,18 @@ def si_stan(state: dict, recs: list, now: datetime) -> dict:
             "fetched_at": now.isoformat(timespec="seconds")}
 
 
+def dzherelo_stan(code: str, state: dict, now: datetime) -> dict:
+    """Запис «XX:stan» для feed.json: коли джерело востаннє відповіло і причина збою поточного запуску."""
+    zaraz, zbii = now.isoformat(timespec="seconds"), ZBII.get(code, "")
+    vdalo = state.get(f"_{code}_vdalo") if zbii else None
+    state[f"_{code}_vdalo"] = vdalo = vdalo or zaraz      # перший запис за вже наявного збою — відлік від нього
+    mynulo = now - datetime.fromisoformat(vdalo)
+    if zbii and mynulo > timedelta(days=ZBII_DNIV):
+        log(f"{code}: УВАГА — джерело не відповідає {mynulo.days} дн. ({zbii})")
+    return {"id": f"{code}:stan", "court": code, "kind": "службовий", "title": "", "date": "", "url": "",
+            "vdalo": vdalo, "zbii": zbii, "fetched_at": zaraz}
+
+
 def refill(feed: list, limit: int = 25) -> int:
     """Донавантажити тексти сторінок для записів MD/LV, у яких їх немає (ліміт або збій попереднього запуску)."""
     n = 0
@@ -513,21 +543,22 @@ def run_once() -> int:
     state = load_json(STATE_FILE, {})
     feed = migrate(state, load_json(FEED_FILE, []))
     now = datetime.now(timezone.utc)
-    new_all, stan_si = [], None
+    new_all, stany = [], []
     for code, fn in SOURCES:
         seen = set(state.get(code, []))
+        ZBII.pop(code, None)
         try:
             recs = fn(seen)
         except Exception as e:  # одне джерело не повинно зупиняти інші
             log(f"{code}: помилка {type(e).__name__}: {e}")
+            ZBII[code] = f"помилка {type(e).__name__}"
             recs = []
         for r in recs:
             r["fetched_at"] = now.isoformat(timespec="seconds")
         new_all += recs
         state[code] = list(dict.fromkeys(list(seen) + [r["id"] for r in recs]))[-5000:]
         log(f"{code}: нових записів {len(recs)}")
-        if code == "SI":
-            stan_si = si_stan(state, recs, now)
+        stany.append(si_stan(state, recs, now) if code == "SI" else dzherelo_stan(code, state, now))
         time.sleep(PAUSE_SEC)
 
     service = [r for r in new_all if r.get("kind") == "службовий"]
@@ -543,7 +574,7 @@ def run_once() -> int:
     filled = refill(feed)
     if filled:
         log(f"Донавантажено тексти сторінок: {filled}")
-    feed = [r for r in feed if r.get("id") != "SI:stan"] + new_all + ([stan_si] if stan_si else [])
+    feed = [r for r in feed if not r.get("id", "").endswith(":stan")] + new_all + stany
     FEED_FILE.write_text(json.dumps(feed, ensure_ascii=False, indent=1), encoding="utf-8")
     STATE_FILE.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
     if new_all:
